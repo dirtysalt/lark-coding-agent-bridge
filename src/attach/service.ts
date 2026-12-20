@@ -284,7 +284,7 @@ export class AttachService {
         .send(entry.chatId, {
           markdown: [
             `⏸ **已暂停推送** \`${entry.sessionId}\`（${entry.title}）`,
-            `在这个群里发 \`/reattach\`（或回到终端执行 \`/lark-bridge-on\`）会重新启用；不再需要的话，${this.retainDays} 天后自动解散，或在绑定的私聊里发 \`/sessions cleanup\` 立即清理。`,
+            `在这个群里发 \`/attach\`（或回到终端执行 \`/lark-bridge-on\`）会重新启用；不再需要的话，${this.retainDays} 天后自动解散，或在绑定的私聊里发 \`/sessions cleanup\` 立即清理。`,
             '在这里发消息不会再送进终端。',
           ].join('\n'),
         })
@@ -295,7 +295,7 @@ export class AttachService {
   }
 
   /**
-   * Re-enable a paused session from its kept group (group-side `/reattach`):
+   * Re-enable a paused session from its kept group (group-side `/attach`):
    * flip it back to active, restore the name and tell the group.
    */
   async reattach(sessionId: string): Promise<AttachEntry> {

@@ -15,7 +15,7 @@ Then tell the user, in one or two sentences:
 
 - the result line the command printed;
 - from now on every finished turn is pushed to this session's own Feishu group (named `🔗 <title>`); just send a message in that group to continue this session — no reply/@ needed (in legacy DM mode, reply to a pushed message instead);
-- messages from Feishu are delivered into this open terminal session (shown as "Message from @lark-bridge"); keep the terminal open — if it has exited, messages are not run. `/lark-bridge-off` pauses pushes (the group is kept, auto-disbanded after a few days); `/reattach` in the group revives a paused session.
+- messages from Feishu are delivered into this open terminal session (shown as "Message from @lark-bridge"); keep the terminal open — if it has exited, messages are not run. `/lark-bridge-off` pauses pushes (the group is kept, auto-disbanded after a few days); `/attach` in the group revives a paused session.
 
 If the command fails:
 

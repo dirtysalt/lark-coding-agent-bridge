@@ -188,7 +188,7 @@ export function helpCard(agentName = 'Agent'): object {
         '- `/new chat [name]` — 新建群+新会话，自动拉你进群',
         '- `/resume [N]` — 列出并恢复历史会话（最多 N 条）',
         '- `/sessions` — 列出终端 session（活跃/已暂停）；`/sessions here` 设当前私聊为推送会话（旧模式）；`/sessions cleanup` 清理已暂停的；`/sessions retain <天>` 设自动清理天数',
-        '- `/detach` — 在 session 群里发送，或回复某条推送发送，暂停该终端 session 的推送（群保留）；在暂停的群里发 `/reattach` 重新启用',
+        '- `/detach` — 在 session 群里发送，或回复某条推送发送，暂停该终端 session 的推送（群保留）；在暂停的群里发 `/attach` 重新启用',
         '- `/cd <path>` — 切换工作目录（会重置 session）',
         '- `/ws list|save <name>|use <name>|remove <name>` — 工作目录',
         '- `/account` — 查看当前应用；`/account change` 换 appId/secret 并重连',
