@@ -161,6 +161,39 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 私聊不需要 @。群和话题群默认必须 `@bot`；`@all` 会被忽略。支持的云文档评论里 @bot 就会触发回复。
 
+## 终端 session 接到飞书（attach）
+
+在电脑终端里开的 Claude Code session，可以随时接到飞书：每轮结束，把 Claude 的最后一条回复推到你和 bot 的**私聊**里，消息开头带 `[完整 session id · 标签]`。你**回复**哪条推送，这段文字就会送进终端里**开着的**那个 session：bridge 起一个一次性的 `claude -p`（名字 `lark-bridge`，只能调用 `SendMessage`），通过 Claude Code 自带的跨 session 消息把原文发过去，终端里显示为 `Message from @lark-bridge`，飞书里回一句“✓ 已送进终端”。bridge 自己不会在后台接管这个 session。直接发的新消息（不是回复）仍然走私聊原本的 session，不受影响。所有 session 都在一个会话里，不会开一堆群或话题。
+
+一次性准备：
+
+1. 在和 bot 的私聊里发 `/sessions here`，把它设为推送会话。
+2. 安装 Claude Code 侧的 skill 和 Stop hook（在本仓库根目录执行）：
+
+```bash
+mkdir -p ~/.claude/skills
+ln -s "$PWD/integrations/claude-code/skills/lark-bridge-on"  ~/.claude/skills/lark-bridge-on
+ln -s "$PWD/integrations/claude-code/skills/lark-bridge-off" ~/.claude/skills/lark-bridge-off
+```
+
+然后在 `~/.claude/settings.json` 的 `hooks.Stop` 里加一个命令（路径换成本仓库的绝对路径）：
+
+```json
+{ "type": "command", "command": "/path/to/lark-coding-agent-bridge/integrations/claude-code/hooks/lark-stop-hook.sh" }
+```
+
+hook 只对 attach 过的 session 生效（其余 session 只多一次文件判断）；bridge 自己起的 `claude -p` 会被跳过，不会重复推送。如果 `lark-channel-bridge` 不在 PATH 上，设置 `LARK_CHANNEL_BRIDGE_BIN` 指向 `bin/lark-channel-bridge.mjs`。
+
+日常使用：
+
+| 在哪 | 做什么 |
+|---|---|
+| 终端 session 里 | `/lark-bridge-on`：绑定当前 session，之后每轮结束推送到私聊；`/lark-bridge-off`：停止推送 |
+| 飞书私聊 | 回复某条推送 = 给该 session 发消息；`/sessions`：列出这台机器上绑定的 session；回复某条推送发 `/detach`：停止该 session 的推送 |
+| 命令行 | `lark-channel-bridge attach / notify / detach / sessions`（skill 和 hook 用的就是它们） |
+
+注意：终端要一直开着。终端里的 session 已经退出时，回复不会执行，飞书里只提示“终端已退出”。只转发文字，附件不转。终端 session 需要和转发用的 `claude -p` 同一类权限模式（`--dangerously-skip-permissions` / bypass），否则消息会被 Claude Code 拦下等你在终端里批准。停止推送后，之前的推送仍可回复。多台机器各跑一个 bridge（各用一个 bot）即可。
+
 ## 回复展示与 COT
 
 `/config` 可以调整三类展示选项：

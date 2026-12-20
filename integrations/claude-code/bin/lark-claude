@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Start a Claude Code session that is attached to Feishu from the first turn.
+#
+#   lark-claude                      # label = last two path segments of $PWD
+#   lark-claude -t "fix flaky UT"    # custom label
+#   lark-claude -t x -- --model opus # everything after -- goes to claude
+#
+# Picks the session id up front (claude --session-id), attaches it with
+# `lark-channel-bridge attach`, then execs claude. If the bridge is not
+# running, claude still starts — run /lark-bridge-on later to attach.
+set -euo pipefail
+
+title=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -t|--title) title="${2:-}"; shift 2 ;;
+    --) shift; break ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    *) break ;;
+  esac
+done
+
+sid="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+bridge="${LARK_CHANNEL_BRIDGE_BIN:-lark-channel-bridge}"
+args=(attach --session "$sid" --cwd "$PWD")
+[ -n "$title" ] && args+=(--title "$title")
+
+if ! "$bridge" "${args[@]}"; then
+  echo "⚠️  没接上飞书（见上面的错误），照常启动 claude；之后可以在 session 里执行 /lark-bridge-on。" >&2
+fi
+exec claude --session-id "$sid" "$@"

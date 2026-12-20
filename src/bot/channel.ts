@@ -687,9 +687,11 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       threadId,
     });
   }
-  const scope = chatMode === 'topic' && threadId
-    ? `${msg.chatId}:${threadId}`
-    : msg.chatId;
+  // A reply to a message pushed for an attached terminal session runs in
+  // that session's scope (see src/attach). Everything else is unchanged.
+  const attachedScope = controls.attach?.scopeForMessage(emsg);
+  const scope = attachedScope
+    ?? (chatMode === 'topic' && threadId ? `${msg.chatId}:${threadId}` : msg.chatId);
   log.info('intake', 'enter', {
     scope,
     chatType: msg.chatType,
@@ -783,8 +785,41 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
+  // Replies to an attached terminal session go into that terminal (via
+  // Claude Code's cross-session messaging), never into a bridge-run agent.
+  if (controls.attach && scope.startsWith('attach:')) {
+    await relayToTerminal(channel, controls.attach, scope.slice('attach:'.length), emsg);
+    return;
+  }
+
   const size = pending.push(scope, emsg);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
+}
+
+async function relayToTerminal(
+  channel: LarkChannel,
+  attach: NonNullable<Controls['attach']>,
+  sessionId: string,
+  msg: NormalizedMessage,
+): Promise<void> {
+  const opts = { replyTo: msg.messageId };
+  const text = msg.content.trim();
+  if (!text) {
+    await channel.send(msg.chatId, { markdown: '⚠️ 只能转发文字消息，这条没有送进终端。' }, opts);
+    return;
+  }
+  const result = await attach.deliver(sessionId, text);
+  const dropped = msg.resources.length > 0 ? '\n（附件没有转发，只送了文字。）' : '';
+  const markdown =
+    result.status === 'delivered'
+      ? `✓ 已送进终端 session \`${result.target}\`${dropped}`
+      : result.status === 'gone'
+        ? `⚠️ session \`${sessionId}\` 的终端已经退出，这条回复没有执行。回到电脑后用 \`claude --resume ${sessionId}\` 打开再说。`
+        : `❌ 没送进终端 session \`${result.target}\`：${result.detail.slice(0, 300)}`;
+  log.info('attach', 'relay', { sessionId, status: result.status });
+  await channel
+    .send(msg.chatId, { markdown }, opts)
+    .catch((err) => log.warn('attach', 'relay-ack-failed', { err: String(err) }));
 }
 
 interface RunBatchDeps {

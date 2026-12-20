@@ -10,6 +10,10 @@ import { refreshOwnerControls } from '../policy/owner';
 import { SessionStore } from '../session/store';
 import { SessionCatalog } from '../session/catalog';
 import { WorkspaceStore } from '../workspace/store';
+import { join } from 'node:path';
+import { AttachStore } from '../attach/store';
+import { AttachService } from '../attach/service';
+import { startAttachApi, type AttachApiHandle } from '../attach/server';
 import { preFlightChecks } from '../cli/preflight';
 import {
   assertReconnectAgentKindUnchanged,
@@ -66,6 +70,8 @@ class ManagedProfile {
   entry!: ProcessEntry;
   startedAt = '';
   private restarting = false;
+  private attach?: AttachService;
+  private attachApi?: AttachApiHandle;
 
   constructor(
     readonly profile: string,
@@ -120,6 +126,7 @@ class ManagedProfile {
         controls: this.controls,
         appPaths: this.appPaths,
       });
+      await this.startAttach();
       const botName = this.bridge.channel.botIdentity?.name;
       if (botName) {
         await updateEntry(this.entry.id, { botName }, this.appPaths.userRegistryFile).catch((err) =>
@@ -135,7 +142,38 @@ class ManagedProfile {
     }
   }
 
+  /**
+   * Attach API: lets terminal-started sessions bind to a topic in the hub
+   * topic group. Best-effort — a failure here must not take the bot down.
+   */
+  private async startAttach(): Promise<void> {
+    try {
+      const store = new AttachStore(
+        join(this.appPaths.profileDir, 'attached.json'),
+        join(this.appPaths.rootDir, 'attached'),
+        this.appPaths.profile,
+      );
+      await store.load();
+      this.attach = new AttachService({
+        store,
+        sessions: this.sessions,
+        workspaces: this.workspaces,
+        channel: () => this.bridge?.channel,
+      });
+      this.controls.attach = this.attach;
+      this.attachApi = await startAttachApi(
+        this.attach,
+        join(this.appPaths.profileDir, 'attach-api.json'),
+      );
+    } catch (err) {
+      log.warn('attach', 'start-failed', { profile: this.profile, err: String(err) });
+    }
+  }
+
   async stop(): Promise<void> {
+    await this.attachApi?.close().catch(() => undefined);
+    this.attachApi = undefined;
+    await this.attach?.flush().catch(() => undefined);
     try {
       await this.bridge?.disconnect();
     } catch (err) {
@@ -176,6 +214,7 @@ class ManagedProfile {
       profileConfig: currentProfileConfig,
       ownerRefreshState: 'unknown',
       knownChats: [],
+      ...(self.attach ? { attach: self.attach } : {}),
       async refreshOwner(channelOverride) {
         const target = channelOverride ?? self.bridge?.channel;
         if (!target) return;

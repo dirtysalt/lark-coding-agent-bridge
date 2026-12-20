@@ -147,7 +147,8 @@ async function resolveScope(
   const chatId = deps.evt.chatId;
   const mode = await deps.chatModeCache.resolve(deps.channel, chatId);
   if (mode !== 'topic') {
-    return { scope: chatId, threadId: undefined, mode };
+    const attached = await deps.controls.attach?.scopeForCarrier(chatId, deps.evt.messageId);
+    return { scope: attached ?? chatId, threadId: undefined, mode };
   }
   // Topic group — need the carrier message's thread_id to compose scope.
   // One API call per click; could cache by messageId if it ever becomes hot.

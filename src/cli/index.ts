@@ -25,6 +25,7 @@ import {
 } from './commands/service';
 import { runStart } from './commands/start';
 import { runUi } from './commands/ui';
+import { runAttach, runDetach, runNotify, runSessions } from './commands/attach';
 
 const program = new Command();
 
@@ -158,6 +159,50 @@ program
   .description('Kill a running bridge process by short id or list index (SIGTERM, then SIGKILL after 2s). Was `stop <target>` in older versions.')
   .action(async (target: string) => {
     await runKillCli(target);
+  });
+
+// === terminal-session attach (bind a locally started agent session to a topic) ===
+
+program
+  .command('attach')
+  .description('Bind a terminal-started Claude Code session: push its turns to the Feishu DM, route replies back')
+  .requiredOption('--session <id>', 'Claude Code session id (UUID)')
+  .option('--cwd <path>', 'session working directory (default: current directory)')
+  .option('--title <text>', 'label shown on pushed messages (default: last two path segments of cwd)')
+  .option('--profile <name>', 'profile name (defaults to active profile)')
+  .action(async (opts: { session: string; cwd?: string; title?: string; profile?: string }) => {
+    await runAttach(opts);
+  });
+
+program
+  .command('notify')
+  .description('Push a message for an attached session to the Feishu DM (used by the Claude Code Stop hook)')
+  .requiredOption('--session <id>', 'Claude Code session id (UUID)')
+  .option('--text <text>', 'message text')
+  .option('--transcript <path>', 'read the last assistant turn from this transcript jsonl')
+  .option('--quiet', 'never fail: no-op when not attached, log errors to stderr')
+  .option('--hook-input', 'read a Claude Code Stop-hook JSON payload from stdin')
+  .option('--profile <name>', 'profile name (default: the one the session is attached to)')
+  .action(async (opts: { session: string; text?: string; transcript?: string; quiet?: boolean; hookInput?: boolean; profile?: string }) => {
+    await runNotify(opts);
+  });
+
+program
+  .command('detach')
+  .description('Stop pushing terminal turns of a session')
+  .requiredOption('--session <id>', 'Claude Code session id (UUID)')
+  .option('--profile <name>', 'profile name (default: the one the session is attached to)')
+  .action(async (opts: { session: string; profile?: string }) => {
+    await runDetach(opts);
+  });
+
+program
+  .command('sessions')
+  .description('List attached terminal sessions')
+  .option('--profile <name>', 'profile name (defaults to active profile)')
+  .option('--json', 'print raw JSON')
+  .action(async (opts: { profile?: string; json?: boolean }) => {
+    await runSessions(opts);
   });
 
 // === service-level commands (OS-managed daemon: launchd/systemd/schtasks) ===

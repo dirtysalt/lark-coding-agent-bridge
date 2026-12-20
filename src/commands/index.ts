@@ -85,6 +85,7 @@ import { isMeetingNo } from '../meeting/api';
 import { answerInMeeting, meetingScopeId } from '../meeting/orchestrator';
 import type { MeetingSession } from '../meeting/session';
 import { hasStructuredLarkCliUserAuth } from '../lark-cli/identity-policy';
+import type { AttachService } from '../attach/service';
 
 export interface Controls {
   profile: string;
@@ -112,6 +113,9 @@ export interface Controls {
   /** In-meeting agent manager; present only while the channel is connected and
    * `meeting.enabled` is on. Late-bound by startChannel. */
   meeting?: MeetingManager;
+  /** Terminal-session ↔ topic attachments (`/sessions`, `/detach`). Absent in
+   * tests and in callers that don't host the attach API. */
+  attach?: AttachService;
 }
 
 export interface CommandContext {
@@ -186,6 +190,8 @@ const handlers: Record<string, Handler> = {
   '/invite': handleInvite,
   '/remove': handleRemove,
   '/meeting': handleMeeting,
+  '/sessions': handleSessions,
+  '/detach': handleDetach,
 };
 
 /**
@@ -207,6 +213,9 @@ const ADMIN_COMMANDS = new Set([
   // Joining a meeting makes the bot visible to every participant and exposes
   // meeting content to the agent — owner/admin only.
   '/meeting',
+  // Attached terminal sessions expose local paths and bind topics to them.
+  '/sessions',
+  '/detach',
 ]);
 
 function isAdminCommand(cmd: string): boolean {
@@ -378,6 +387,74 @@ async function handleNewChat(rawName: string, ctx: CommandContext): Promise<void
   await reply(
     ctx,
     `✓ 已创建群 **${created.name}**，去新群里继续。`,
+  );
+}
+
+async function handleSessions(args: string, ctx: CommandContext): Promise<void> {
+  const attach = ctx.controls.attach;
+  if (!attach) {
+    await reply(ctx, '当前进程没有启用 attach（终端 session 推送）。');
+    return;
+  }
+  const sub = args.trim();
+  if (sub === 'here') {
+    if (ctx.chatMode !== 'p2p') {
+      await reply(ctx, '请在和 bot 的**私聊**里执行 `/sessions here`：所有终端 session 都推到这一个会话里。');
+      return;
+    }
+    attach.setHub(ctx.msg.chatId);
+    await reply(
+      ctx,
+      '✓ 终端 session 会推送到这个私聊。在终端的 Claude Code 里执行 `/lark-bridge-on` 绑定；回复哪条推送，就是在给哪个 session 发消息。',
+    );
+    return;
+  }
+  if (sub) {
+    await reply(ctx, '用法：`/sessions` 列出已绑定的终端 session；`/sessions here` 把当前私聊设为推送会话。');
+    return;
+  }
+  const entries = attach.list();
+  const hubLine = attach.hubChatId
+    ? `推送会话：${attach.hubChatId === ctx.msg.chatId ? '当前私聊' : attach.hubChatId}`
+    : '推送会话：未设置（在和 bot 的私聊里发 `/sessions here`）';
+  if (entries.length === 0) {
+    await reply(ctx, `${hubLine}\n还没有绑定的终端 session。`);
+    return;
+  }
+  const lines = entries.map((e) => {
+    const here = e.scope === ctx.scope ? ' ← 当前回复的' : '';
+    const preview = e.lastText ? `\n  > ${e.lastText.replace(/\s+/g, ' ').slice(0, 80)}` : '';
+    return `- \`${e.sessionId}\` **${e.title}** · \`${e.host}\` · ${formatRelTime(e.updatedAt)}${here}\n  \`${e.cwd}\`${preview}`;
+  });
+  await reply(ctx, [hubLine, `共 ${entries.length} 个：`, ...lines].join('\n'));
+}
+
+async function handleDetach(args: string, ctx: CommandContext): Promise<void> {
+  const attach = ctx.controls.attach;
+  if (!attach) {
+    await reply(ctx, '当前进程没有启用 attach（终端 session 推送）。');
+    return;
+  }
+  const prefix = args.trim();
+  let sessionId: string | undefined;
+  if (prefix) {
+    const matched = attach.list().filter((e) => e.sessionId.startsWith(prefix));
+    if (matched.length > 1) {
+      await reply(ctx, `前缀 \`${prefix}\` 匹配到多个 session，请多写几位。`);
+      return;
+    }
+    sessionId = matched[0]?.sessionId;
+  } else if (ctx.scope.startsWith('attach:')) {
+    sessionId = ctx.scope.slice('attach:'.length);
+  }
+  const entry = sessionId ? await attach.detach(sessionId) : undefined;
+  if (!entry) {
+    await reply(ctx, '没有找到绑定的终端 session。用法：回复某条推送发 `/detach`，或 `/detach <session id 前缀>`。');
+    return;
+  }
+  await reply(
+    ctx,
+    `✓ 已停止推送 \`${entry.sessionId}\`。之前的推送仍可回复，终端开着时会送进这个 session。`,
   );
 }
 
