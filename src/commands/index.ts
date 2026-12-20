@@ -223,8 +223,12 @@ function isAdminCommand(cmd: string): boolean {
   return ADMIN_COMMANDS.has(cmd.startsWith('/') ? cmd : `/${cmd}`);
 }
 
+/** Bare words that open the help guide without the leading slash. */
+const BARE_HELP_WORDS = new Set(['help', '?', '？', '帮助', '菜单', 'menu']);
+
 export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
-  const trimmed = ctx.msg.content.trim();
+  let trimmed = ctx.msg.content.trim();
+  if (BARE_HELP_WORDS.has(trimmed.toLowerCase())) trimmed = '/help';
   if (!trimmed.startsWith('/')) return false;
   const parts = trimmed.split(/\s+/);
   const cmd = parts[0] ?? '';
