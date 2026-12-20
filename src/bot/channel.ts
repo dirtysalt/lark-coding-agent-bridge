@@ -859,14 +859,40 @@ async function relayToTerminal(
     return;
   }
   const result = await attach.deliver(sessionId, text);
-  const dropped = msg.resources.length > 0 ? '\n（附件没有转发，只送了文字。）' : '';
-  const markdown =
-    result.status === 'delivered'
-      ? `✓ 已送进终端 session \`${result.target}\`${dropped}`
-      : result.status === 'gone'
-        ? `⚠️ session \`${sessionId}\` 的终端已经退出，这条回复没有执行。回到电脑后用 \`claude --resume ${sessionId}\` 打开再说。`
-        : `❌ 没送进终端 session \`${result.target}\`：${result.detail.slice(0, 300)}`;
   log.info('attach', 'relay', { sessionId, status: result.status });
+  if (result.status === 'delivered') {
+    // Success is acknowledged with a ✅ reaction on the user's message instead
+    // of an extra chat reply — quieter. Attachments aren't forwarded, so those
+    // still get an explicit note.
+    let acked = false;
+    try {
+      const reactionId = await channel.addReaction(msg.messageId, 'DONE');
+      if (reactionId) {
+        acked = true;
+        log.info('reaction', 'added', { messageId: msg.messageId, reactionId });
+      }
+    } catch (err) {
+      log.warn('reaction', 'add-failed', {
+        messageId: msg.messageId,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (msg.resources.length > 0) {
+      await channel
+        .send(msg.chatId, { markdown: '📎 附件没有转发，只把文字送进了终端。' }, opts)
+        .catch((err) => log.warn('attach', 'relay-ack-failed', { err: String(err) }));
+    } else if (!acked) {
+      // Reaction failed (e.g. no permission): fall back to a text ack.
+      await channel
+        .send(msg.chatId, { markdown: `✓ 已送进终端 session \`${result.target}\`` }, opts)
+        .catch((err) => log.warn('attach', 'relay-ack-failed', { err: String(err) }));
+    }
+    return;
+  }
+  const markdown =
+    result.status === 'gone'
+      ? `⚠️ session \`${sessionId}\` 的终端已经退出，这条回复没有执行。回到电脑后用 \`claude --resume ${sessionId}\` 打开再说。`
+      : `❌ 没送进终端 session \`${result.target}\`：${result.detail.slice(0, 300)}`;
   await channel
     .send(msg.chatId, { markdown }, opts)
     .catch((err) => log.warn('attach', 'relay-ack-failed', { err: String(err) }));

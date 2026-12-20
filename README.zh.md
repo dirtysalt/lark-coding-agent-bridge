@@ -163,7 +163,7 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 ## 终端 session 接到飞书（attach）
 
-在电脑终端里开的 Claude Code session，可以随时接到飞书：每次 `attach` 会给它建一个**专属群**（bot 是群主，拉你进群，群名 `🔗 标签`），每轮结束把 Claude 的最后一条回复推到群里，消息开头带 `[完整 session id · 标签]`。你**直接在这个群里发消息**，文字就会送进终端里**开着的**那个 session（不用回复某条消息、不用 @）：bridge 起一个一次性的 `claude -p`（名字 `lark-bridge`，只能调用 `SendMessage`），通过 Claude Code 自带的跨 session 消息把原文发过去，终端里显示为 `Message from @lark-bridge`，飞书里回一句“✓ 已送进终端”。bridge 自己不会在后台接管这个 session，主私聊也不受影响。
+在电脑终端里开的 Claude Code session，可以随时接到飞书：每次 `attach` 会给它建一个**专属群**（bot 是群主，拉你进群，群名 `🔗 标签`），每轮结束把 Claude 的最后一条回复推到群里，消息开头带 `[完整 session id · 标签]`。你**直接在这个群里发消息**，文字就会送进终端里**开着的**那个 session（不用回复某条消息、不用 @）：bridge 起一个一次性的 `claude -p`（名字 `lark-bridge`，只能调用 `SendMessage`），通过 Claude Code 自带的跨 session 消息把原文发过去，终端里显示为 `Message from @lark-bridge`，送达成功会在你的消息上加一个 ✅（DONE）表情回应，不再额外发一条消息（失败时仍会发消息提示）。bridge 自己不会在后台接管这个 session，主私聊也不受影响。
 
 `/lark-bridge-on` 绑定时会把 bot 创建应用时的 owner（你）拉进群，所以建群需要 bot 有 `im:chat` 权限；建群失败（或没有权限）时，如果发过 `/sessions here`，会退回旧模式：推送到主私聊，**回复**某条推送消息才会送进对应 session。
 
