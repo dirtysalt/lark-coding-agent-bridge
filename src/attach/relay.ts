@@ -1,6 +1,8 @@
+import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { resolveAppPaths } from '../config/app-paths';
 import { log } from '../core/logger';
 import { spawnProcess } from '../platform/spawn';
 import { isAlive } from '../runtime/registry';
@@ -17,6 +19,34 @@ export type RelayResult =
   | { status: 'failed'; target: string; detail: string };
 
 const RELAY_TIMEOUT_MS = 120_000;
+
+/**
+ * Optional shell prefix that replaces `claude` for the courier, e.g. to run it
+ * on another Anthropic-compatible backend:
+ *
+ *   ~/.lark-channel/relay-command
+ *   source ~/.private/files/dev.rc >/dev/null 2>&1; run-claude-deepseek-v4
+ *
+ * Lines starting with `#` are ignored. The courier's flags are appended as
+ * "$@". Read on every relay, so edits apply without a restart.
+ */
+export async function readRelayCommand(
+  file = join(resolveAppPaths({ rootDir: process.env.LARK_CHANNEL_HOME }).rootDir, 'relay-command'),
+): Promise<string | undefined> {
+  const raw = process.env.LARK_BRIDGE_RELAY_COMMAND ?? (await readFile(file, 'utf8').catch(() => ''));
+  const cmd = raw
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'))
+    .join('\n');
+  return cmd || undefined;
+}
+
+function courierCommand(prefix: string | undefined, args: string[]): [string, string[]] {
+  if (!prefix) return ['claude', args];
+  const shell = existsSync('/bin/zsh') ? '/bin/zsh' : '/bin/sh';
+  return [shell, ['-c', `${prefix} "$@"`, 'lark-relay', ...args]];
+}
 
 function claudeSessionsDir(): string {
   return join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'sessions');
@@ -76,6 +106,9 @@ export async function relayViaCourier(target: string, text: string): Promise<Rel
   ].join('\n');
   const args = [
     '-p',
+    '--output-format',
+    'stream-json',
+    '--verbose',
     '--permission-mode',
     'bypassPermissions',
     '--model',
@@ -90,8 +123,10 @@ export async function relayViaCourier(target: string, text: string): Promise<Rel
     '--settings',
     '{"disableAllHooks":true}',
   ];
+  const prefix = await readRelayCommand();
   return new Promise((resolve) => {
-    const child = spawnProcess('claude', args, {
+    const [command, argv] = courierCommand(prefix, args);
+    const child = spawnProcess(command, argv, {
       env: { ...process.env, LARK_CHANNEL: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -106,13 +141,47 @@ export async function relayViaCourier(target: string, text: string): Promise<Rel
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      const detail = (out.trim() || err.trim()).slice(-500);
-      log.info('attach', 'relay-done', { target, code, detail: detail.slice(0, 200) });
-      // The courier reports the SendMessage result in prose; "Delivered" is
-      // the tool's own success wording.
-      const ok = code === 0 && /deliver(ed)?\b/i.test(out) && !/\b(held|refused|denied|failed|not found)\b/i.test(out);
-      resolve(ok ? { status: 'delivered', target, detail } : { status: 'failed', target, detail });
+      const sent = parseSendMessageResult(out);
+      const detail = sent?.message ?? (err.trim() || `courier exited with code ${code}`).slice(-500);
+      log.info('attach', 'relay-done', { target, code, success: sent?.success, detail: detail.slice(0, 200) });
+      resolve(sent?.success ? { status: 'delivered', target, detail } : { status: 'failed', target, detail });
     });
     child.stdin?.end(prompt);
   });
+}
+
+/**
+ * Read the SendMessage tool result out of the courier's stream-json output.
+ * The tool answers `{"success": bool, "message": string}`; that is the
+ * delivery verdict, not whatever the courier says about it in prose.
+ */
+export function parseSendMessageResult(streamJson: string): { success: boolean; message: string } | undefined {
+  const toolUseIds = new Set<string>();
+  for (const line of streamJson.split('\n')) {
+    let evt: { type?: string; message?: { content?: unknown } };
+    try {
+      evt = JSON.parse(line) as typeof evt;
+    } catch {
+      continue;
+    }
+    const content = Array.isArray(evt.message?.content) ? (evt.message.content as Array<Record<string, unknown>>) : [];
+    for (const block of content) {
+      if (block.type === 'tool_use' && block.name === 'SendMessage' && typeof block.id === 'string') {
+        toolUseIds.add(block.id);
+      }
+      if (block.type !== 'tool_result' || !toolUseIds.has(String(block.tool_use_id))) continue;
+      const text = Array.isArray(block.content)
+        ? (block.content as Array<{ text?: unknown }>).map((c) => (typeof c.text === 'string' ? c.text : '')).join('')
+        : typeof block.content === 'string'
+          ? block.content
+          : '';
+      try {
+        const res = JSON.parse(text) as { success?: unknown; message?: unknown };
+        return { success: res.success === true, message: typeof res.message === 'string' ? res.message : text };
+      } catch {
+        return { success: block.is_error !== true, message: text };
+      }
+    }
+  }
+  return undefined;
 }

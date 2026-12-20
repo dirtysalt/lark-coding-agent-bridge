@@ -1,0 +1,6 @@
+# Copy to ~/.lark-channel/relay-command to run the lark-bridge courier
+# (the one-shot `claude -p` that relays Feishu replies into terminal sessions)
+# through another command, e.g. Claude Code on an Anthropic-compatible backend.
+# Lines starting with # are ignored. Courier flags are appended as "$@".
+# Re-read on every relay; delete the file to go back to plain `claude`.
+source ~/.my-rc >/dev/null 2>&1; run-claude-deepseek

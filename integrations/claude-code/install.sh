@@ -6,8 +6,7 @@
 # 1. builds this repo and points the global `lark-channel-bridge` at it
 # 2. links the lark-bridge-on / lark-bridge-off skills into ~/.claude/skills
 # 3. adds the Stop hook to ~/.claude/settings.json (idempotent, backup kept)
-# 4. links `lark-claude` into ~/.local/bin
-# 5. restarts (or starts) the bridge
+# 4. restarts (or starts) the bridge
 # Re-running is safe.
 set -euo pipefail
 
@@ -51,10 +50,6 @@ else:
     print("    added")
 PY
 
-echo "==> lark-claude -> ~/.local/bin"
-mkdir -p "$HOME/.local/bin"
-ln -sfn "$here/bin/lark-claude" "$HOME/.local/bin/lark-claude"
-
 echo "==> restart bridge"
 lark-channel-bridge restart 2>/dev/null || lark-channel-bridge start
 
@@ -62,6 +57,5 @@ cat <<'EOF'
 
 Done. Last step, once: send `/sessions here` in your DM with the bot.
 Then:
-  lark-claude [-t label]    start a new session already attached
   /lark-bridge-on | /lark-bridge-off      inside any running session
 EOF

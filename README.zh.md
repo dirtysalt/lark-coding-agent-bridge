@@ -167,8 +167,17 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 一次性准备：
 
-1. 在和 bot 的私聊里发 `/sessions here`，把它设为推送会话。
-2. 安装 Claude Code 侧的 skill 和 Stop hook（在本仓库根目录执行）：
+1. 安装（在本仓库根目录执行，可重复执行）：
+
+```bash
+integrations/claude-code/install.sh
+```
+
+   它会 build 本仓库并把全局 `lark-channel-bridge` 指向这里，把 `lark-bridge-on` / `lark-bridge-off` 两个 skill 链接到 `~/.claude/skills`，往 `~/.claude/settings.json` 的 `hooks.Stop` 里加 Stop hook（会先备份），最后重启 bridge。
+2. 在和 bot 的私聊里发 `/sessions here`，把它设为推送会话。
+
+<details>
+<summary>手动安装</summary>
 
 ```bash
 mkdir -p ~/.claude/skills
@@ -182,6 +191,8 @@ ln -s "$PWD/integrations/claude-code/skills/lark-bridge-off" ~/.claude/skills/la
 { "type": "command", "command": "/path/to/lark-coding-agent-bridge/integrations/claude-code/hooks/lark-stop-hook.sh" }
 ```
 
+</details>
+
 hook 只对 attach 过的 session 生效（其余 session 只多一次文件判断）；bridge 自己起的 `claude -p` 会被跳过，不会重复推送。如果 `lark-channel-bridge` 不在 PATH 上，设置 `LARK_CHANNEL_BRIDGE_BIN` 指向 `bin/lark-channel-bridge.mjs`。
 
 日常使用：
@@ -192,7 +203,27 @@ hook 只对 attach 过的 session 生效（其余 session 只多一次文件判�
 | 飞书私聊 | 回复某条推送 = 给该 session 发消息；`/sessions`：列出这台机器上绑定的 session；回复某条推送发 `/detach`：停止该 session 的推送 |
 | 命令行 | `lark-channel-bridge attach / notify / detach / sessions`（skill 和 hook 用的就是它们） |
 
+转发用的 `claude -p` 默认就是 `claude`。想让它走别的后端（比如 DeepSeek 额度），在 `~/.lark-channel/relay-command` 里写一行 shell 前缀，转发参数会以 `"$@"` 追加在后面，每次转发都重新读取，不用重启，例如：
+
+```sh
+source ~/.my-rc >/dev/null 2>&1; run-claude-deepseek
+```
+
+示例见 `integrations/claude-code/relay-command.example`。前缀要保留 bypass 权限模式（转发参数里已经带了 `--permission-mode bypassPermissions`），并且最终调用的是 Claude Code，因为送达靠的是它的 `SendMessage`。
+
 注意：终端要一直开着。终端里的 session 已经退出时，回复不会执行，飞书里只提示“终端已退出”。只转发文字，附件不转。终端 session 需要和转发用的 `claude -p` 同一类权限模式（`--dangerously-skip-permissions` / bypass），否则消息会被 Claude Code 拦下等你在终端里批准。停止推送后，之前的推送仍可回复。多台机器各跑一个 bridge（各用一个 bot）即可。
+
+本机文件（`~/.lark-channel` 可用 `LARK_CHANNEL_HOME` 改位置）：
+
+| 路径 | 内容 |
+|---|---|
+| `~/.lark-channel/relay-command` | 可选，转发用的命令前缀（见上） |
+| `~/.lark-channel/attached/<session id>` | 已绑定的标记，内容是 profile 名；Stop hook 只看它 |
+| `~/.lark-channel/attached/notify-hook.log` | Stop hook 后台推送的输出 |
+| `~/.lark-channel/profiles/<profile>/attached.json` | 推送会话、已绑定的 session、推送消息到 session 的对应关系 |
+| `~/.lark-channel/profiles/<profile>/attach-api.json` | 本机 attach API 的地址和 token（bridge 启动时生成） |
+
+改了本仓库代码之后，`npx -y pnpm@10.33.0 build` 再 `lark-channel-bridge restart`；全局命令软链到本仓库，不用重新安装。
 
 ## 回复展示与 COT
 

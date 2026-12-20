@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LarkChannel } from '@larksuite/channel';
-import { findLiveClaudeSession } from '../../../src/attach/relay.js';
+import { findLiveClaudeSession, parseSendMessageResult, readRelayCommand } from '../../../src/attach/relay.js';
 import { AttachService } from '../../../src/attach/service.js';
 import { AttachStore } from '../../../src/attach/store.js';
 import { lastTurnText, truncateForNotify } from '../../../src/attach/transcript.js';
@@ -182,5 +182,38 @@ describe('AttachService.deliver', () => {
     live = undefined;
     expect(await service.deliver('sid-1', 'again')).toEqual({ status: 'gone' });
     expect(relay).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('parseSendMessageResult', () => {
+  const line = (o: unknown) => JSON.stringify(o);
+  const use = line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'SendMessage', input: {} }] } });
+  const result = (text: string) =>
+    line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text }] }] } });
+
+  it('uses the tool verdict, not the prose', () => {
+    const ok = [use, result('{"success":true,"message":"Message sent to ryan/x"}'), line({ type: 'result', result: '已发送，但不确定' })];
+    expect(parseSendMessageResult(ok.join('\n'))).toEqual({ success: true, message: 'Message sent to ryan/x' });
+    const bad = [use, result('{"success":false,"message":"No agent named x is reachable."}'), line({ type: 'result', result: 'delivered' })];
+    expect(parseSendMessageResult(bad.join('\n'))?.success).toBe(false);
+  });
+
+  it('returns undefined when SendMessage was never called', () => {
+    expect(parseSendMessageResult(line({ type: 'result', result: 'Delivered' }))).toBeUndefined();
+  });
+});
+
+describe('readRelayCommand', () => {
+  afterEach(async () => {
+    for (const c of cleanups.splice(0)) await c();
+  });
+
+  it('reads the shell prefix, ignoring comments; absent means plain claude', async () => {
+    const file = join(await tempDir(), 'relay-command');
+    expect(await readRelayCommand(file)).toBeUndefined();
+    await writeFile(file, '# courier backend\nsource ~/x.rc; run-claude-ds\n');
+    expect(await readRelayCommand(file)).toBe('source ~/x.rc; run-claude-ds');
+    await writeFile(file, '# only a comment\n');
+    expect(await readRelayCommand(file)).toBeUndefined();
   });
 });
