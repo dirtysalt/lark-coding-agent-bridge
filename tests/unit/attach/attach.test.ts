@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LarkChannel } from '@larksuite/channel';
-import { findLiveClaudeSession, parseSendMessageResult, readRelayCommand } from '../../../src/attach/relay.js';
+import { findLiveClaudeSession, listLiveClaudeSessions, parseSendMessageResult, readRelayCommand } from '../../../src/attach/relay.js';
 import { AttachService } from '../../../src/attach/service.js';
 import { AttachStore } from '../../../src/attach/store.js';
 import { lastTurnText, truncateForNotify } from '../../../src/attach/transcript.js';
@@ -331,6 +331,33 @@ describe('findLiveClaudeSession', () => {
     await rec(process.pid, { kind: 'print' });
     expect(await findLiveClaudeSession('sid-live-1', dir)).toBeUndefined();
     expect(await findLiveClaudeSession('sid-live-1', join(dir, 'missing'))).toBeUndefined();
+  });
+});
+
+describe('listLiveClaudeSessions', () => {
+  afterEach(async () => {
+    for (const c of cleanups.splice(0)) await c();
+  });
+
+  it('lists live interactive sessions with name, cwd and status', async () => {
+    const dir = join(await tempDir(), 'sessions');
+    await mkdir(dir);
+    await writeFile(
+      join(dir, `${process.pid}.json`),
+      JSON.stringify({ pid: process.pid, sessionId: 'sid-a', kind: 'interactive', name: 'pa', cwd: '/repo', status: 'idle' }),
+    );
+    await writeFile(
+      join(dir, '2147000000.json'),
+      JSON.stringify({ pid: 2_147_000_000, sessionId: 'sid-dead', kind: 'interactive', name: 'dead' }),
+    );
+    await writeFile(
+      join(dir, '999999999.json'),
+      JSON.stringify({ pid: process.pid, sessionId: 'sid-print', kind: 'print', name: 'print' }),
+    );
+    expect(await listLiveClaudeSessions(dir)).toEqual([
+      { pid: process.pid, sessionId: 'sid-a', name: 'pa', cwd: '/repo', status: 'idle' },
+    ]);
+    expect(await listLiveClaudeSessions(join(dir, 'missing'))).toEqual([]);
   });
 });
 

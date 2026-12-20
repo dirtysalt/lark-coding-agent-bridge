@@ -187,7 +187,7 @@ export function helpCard(agentName = 'Agent'): object {
         '- `/new` `/reset` — 清空当前 chat 的会话',
         '- `/new chat [name]` — 新建群+新会话，自动拉你进群',
         '- `/resume [N]` — 列出并恢复历史会话（最多 N 条）',
-        '- `/sessions` — 列出终端 session（活跃/已暂停）；`/sessions here` 设当前私聊为推送会话（旧模式）；`/sessions cleanup` 清理已暂停的；`/sessions retain <天>` 设自动清理天数',
+        '- `/sessions` — 列出终端 session（活跃/已暂停）；`/sessions live` 列出本机在线 Claude Code session；`/sessions tell <name|id前缀> <内容>` 给它发消息；`/sessions cleanup` 清理已暂停的；`/sessions retain <天>` 设自动清理天数',
         '- `/detach` — 在 session 群里发送，或回复某条推送发送，暂停该终端 session 的推送（群保留）；在暂停的群里发 `/attach` 重新启用',
         '- `/cd <path>` — 切换工作目录（会重置 session）',
         '- `/ws list|save <name>|use <name>|remove <name>` — 工作目录',

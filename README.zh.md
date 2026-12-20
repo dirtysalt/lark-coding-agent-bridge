@@ -205,7 +205,7 @@ hook 只对 attach 过的 session 生效（其余 session 只多一次文件判�
 |---|---|
 | 终端 session 里 | `/lark-bridge-on`：绑定当前 session，建专属群并推送每轮回复；`/lark-bridge-off`：暂停推送（群保留，到期自动解散） |
 | session 专属群 | 直接发消息 = 给该 session 发消息（免 @）；`/detach`：暂停该 session 的推送（群保留）；`/attach`：重新启用已暂停的 session |
-| 飞书私聊 | `/sessions`：列出这台机器上的 session（活跃/已暂停、群 id）；`/sessions cleanup`：立即解散所有已暂停的群；`/sessions retain <天>`：设自动清理天数；旧模式下回复某条推送 = 给该 session 发消息 |
+| 飞书私聊 | `/sessions`：列出这台机器上绑定的 session（活跃/已暂停、群 id）；`/sessions live`：列出本机所有在线的 Claude Code session（读 `~/.claude/sessions`）；`/sessions tell <name\|id 前缀> <内容>`：给某个在线 session 发消息（例如 `/sessions tell 3f2a /lark-bridge-on` 让它自己绑定）；`/sessions cleanup`：立即解散所有已暂停的群；`/sessions retain <天>`：设自动清理天数；旧模式下回复某条推送 = 给该 session 发消息 |
 | 命令行 | `lark-channel-bridge attach / notify / detach / sessions`（skill 和 hook 用的就是它们；`sessions --cleanup`、`sessions --retain <天>`、`detach --delete-group`） |
 
 转发用的 `claude -p` 默认就是 `claude`。想让它走别的后端（比如 DeepSeek 额度），在 `~/.lark-channel/relay-command` 里写一行 shell 前缀，转发参数会以 `"$@"` 追加在后面，每次转发都重新读取，不用重启，例如：

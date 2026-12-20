@@ -87,6 +87,52 @@ export async function findLiveClaudeSession(
   return undefined;
 }
 
+export interface LiveClaudeSessionInfo extends LiveClaudeSession {
+  sessionId: string;
+  cwd?: string;
+  status?: string;
+}
+
+/** Every live interactive Claude Code session on this machine. */
+export async function listLiveClaudeSessions(
+  dir = claudeSessionsDir(),
+): Promise<LiveClaudeSessionInfo[]> {
+  let files: string[];
+  try {
+    files = await readdir(dir);
+  } catch {
+    return [];
+  }
+  const out: LiveClaudeSessionInfo[] = [];
+  for (const file of files) {
+    if (!/^\d+\.json$/.test(file)) continue;
+    try {
+      const rec = JSON.parse(await readFile(join(dir, file), 'utf8')) as {
+        pid?: unknown;
+        sessionId?: unknown;
+        kind?: unknown;
+        name?: unknown;
+        cwd?: unknown;
+        status?: unknown;
+      };
+      if (rec.kind !== 'interactive') continue;
+      if (typeof rec.pid !== 'number' || !isAlive(rec.pid)) continue;
+      if (typeof rec.sessionId !== 'string' || !rec.sessionId) continue;
+      if (typeof rec.name !== 'string' || !rec.name) continue;
+      out.push({
+        pid: rec.pid,
+        sessionId: rec.sessionId,
+        name: rec.name,
+        ...(typeof rec.cwd === 'string' ? { cwd: rec.cwd } : {}),
+        ...(typeof rec.status === 'string' ? { status: rec.status } : {}),
+      });
+    } catch {
+      continue;
+    }
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
 /**
  * Deliver `text` into a running terminal session through Claude Code's own
  * cross-session messaging: a one-shot courier session (`claude -p`, same

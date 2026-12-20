@@ -62,6 +62,7 @@ import {
   type RunState,
 } from '../card/run-state';
 import { formatRelTime, listRecentSessions, type SessionSummary } from '../session/history';
+import { listLiveClaudeSessions, relayViaCourier } from '../attach/relay';
 import {
   listCodexThreadHistory,
   type CodexThreadHistoryEntry,
@@ -409,6 +410,69 @@ async function handleSessions(args: string, ctx: CommandContext): Promise<void> 
     );
     return;
   }
+  if (sub === 'live') {
+    const live = await listLiveClaudeSessions();
+    if (live.length === 0) {
+      await reply(ctx, '这台机器上没有正在运行的 Claude Code 交互 session。');
+      return;
+    }
+    const entries = attach.list();
+    const lines = live.map((s) => {
+      const e = entries.find((x) => x.sessionId === s.sessionId);
+      const state = !e ? '未绑定' : e.status === 'inactive' ? '已暂停' : '已绑定';
+      const cwd = s.cwd ? `\n  \`${s.cwd}\`` : '';
+      return `- **${s.name}** · ${state} · \`${s.sessionId.slice(0, 8)}\` · pid ${s.pid}${s.status ? ` · ${s.status}` : ''}${cwd}`;
+    });
+    await reply(
+      ctx,
+      [
+        `正在运行的 Claude Code session（${live.length} 个）：`,
+        ...lines,
+        '',
+        '发消息给某个 session：`/sessions tell <name 或 id 前缀> <内容>`，例如 `/sessions tell 3f2a /lark-bridge-on`',
+      ].join('\n'),
+    );
+    return;
+  }
+  if (sub === 'tell' || sub.startsWith('tell ')) {
+    const rest = sub.slice('tell'.length).trim();
+    const m = /^(\S+)\s+([\s\S]+)$/.exec(rest);
+    if (!m) {
+      await reply(ctx, '用法：`/sessions tell <name 或 id 前缀> <内容>`');
+      return;
+    }
+    const [, target, text] = m as unknown as [string, string, string];
+    const live = await listLiveClaudeSessions();
+    const needle = target.toLowerCase();
+    const matched = live.filter(
+      (s) => s.name.toLowerCase() === needle || s.sessionId.toLowerCase().startsWith(needle),
+    );
+    if (matched.length === 0) {
+      const byNamePrefix = live.filter((s) => s.name.toLowerCase().startsWith(needle));
+      if (byNamePrefix.length === 1) matched.push(byNamePrefix[0]!);
+      else if (byNamePrefix.length > 1) {
+        await reply(ctx, `\`${target}\` 匹配到多个 session，请写得更具体：\n${byNamePrefix.map((s) => `- ${s.name} \`${s.sessionId.slice(0, 8)}\``).join('\n')}`);
+        return;
+      }
+    }
+    if (matched.length === 0) {
+      await reply(ctx, `没找到匹配 \`${target}\` 的在线 Claude Code session。发 \`/sessions live\` 查看列表。`);
+      return;
+    }
+    if (matched.length > 1) {
+      await reply(ctx, `\`${target}\` 匹配到多个 session，请写得更具体：\n${matched.map((s) => `- ${s.name} \`${s.sessionId.slice(0, 8)}\``).join('\n')}`);
+      return;
+    }
+    const sess = matched[0]!;
+    const result = await relayViaCourier(sess.name, text);
+    await reply(
+      ctx,
+      result.status === 'delivered'
+        ? `✓ 已发给 session **${sess.name}**`
+        : `❌ 没送到 session **${sess.name}**：${result.status === 'failed' ? result.detail.slice(0, 300) : 'session 不可达'}`,
+    );
+    return;
+  }
   if (sub === 'cleanup') {
     const removed = await attach.cleanupInactive();
     await reply(
@@ -433,7 +497,7 @@ async function handleSessions(args: string, ctx: CommandContext): Promise<void> 
   if (sub) {
     await reply(
       ctx,
-      '用法：`/sessions` 列出终端 session；`/sessions here` 把当前私聊设为推送会话（旧的回复模式）；`/sessions cleanup` 立即清理已暂停的 session 和群；`/sessions retain <天>` 设置自动清理天数。',
+      '用法：`/sessions` 列出已绑定的终端 session；`/sessions live` 列出本机所有在线的 Claude Code session；`/sessions tell <name|id前缀> <内容>` 给某个在线 session 发消息；`/sessions here` 把当前私聊设为推送会话（旧模式）；`/sessions cleanup` 清理已暂停的；`/sessions retain <天>` 设置自动清理天数。',
     );
     return;
   }
