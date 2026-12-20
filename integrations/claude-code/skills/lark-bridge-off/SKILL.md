@@ -11,4 +11,4 @@ Run exactly:
 lark-channel-bridge detach --session "${CLAUDE_SESSION_ID}"
 ```
 
-Report the printed result in one sentence. Messages already pushed can still be replied to later (delivered into this session while its terminal is open); only new pushes stop. If it fails with "not attached", just say the session was not attached.
+Report the printed result in one sentence. Pushing pauses; the session's group is kept (renamed `⏸ label`) so history stays, and is disbanded automatically after the retain window (default 7 days; `/sessions cleanup` in Feishu deletes it now). Running `/lark-bridge-on` again reuses that group. In legacy DM mode, messages already pushed can still be replied to. If it fails with "not attached", just say the session was not attached.

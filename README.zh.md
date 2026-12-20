@@ -163,7 +163,11 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 ## 终端 session 接到飞书（attach）
 
-在电脑终端里开的 Claude Code session，可以随时接到飞书：每轮结束，把 Claude 的最后一条回复推到你和 bot 的**私聊**里，消息开头带 `[完整 session id · 标签]`。你**回复**哪条推送，这段文字就会送进终端里**开着的**那个 session：bridge 起一个一次性的 `claude -p`（名字 `lark-bridge`，只能调用 `SendMessage`），通过 Claude Code 自带的跨 session 消息把原文发过去，终端里显示为 `Message from @lark-bridge`，飞书里回一句“✓ 已送进终端”。bridge 自己不会在后台接管这个 session。直接发的新消息（不是回复）仍然走私聊原本的 session，不受影响。所有 session 都在一个会话里，不会开一堆群或话题。
+在电脑终端里开的 Claude Code session，可以随时接到飞书：每次 `attach` 会给它建一个**专属群**（bot 是群主，拉你进群，群名 `🔗 标签`），每轮结束把 Claude 的最后一条回复推到群里，消息开头带 `[完整 session id · 标签]`。你**直接在这个群里发消息**，文字就会送进终端里**开着的**那个 session（不用回复某条消息、不用 @）：bridge 起一个一次性的 `claude -p`（名字 `lark-bridge`，只能调用 `SendMessage`），通过 Claude Code 自带的跨 session 消息把原文发过去，终端里显示为 `Message from @lark-bridge`，飞书里回一句“✓ 已送进终端”。bridge 自己不会在后台接管这个 session，主私聊也不受影响。
+
+`/lark-bridge-on` 绑定时会把 bot 创建应用时的 owner（你）拉进群，所以建群需要 bot 有 `im:chat` 权限；建群失败（或没有权限）时，如果发过 `/sessions here`，会退回旧模式：推送到主私聊，**回复**某条推送消息才会送进对应 session。
+
+`/lark-bridge-off`（或群里的 `/detach`）只是**暂停**：停止推送和路由，群保留并改名为 `⏸ 标签`，历史都在；超过保留期（默认 7 天，`/sessions retain <天>` 调整，`0` = 不自动删）后由 bridge 定期**解散**；`/sessions cleanup`（或 `lark-channel-bridge sessions --cleanup`）可以立即清理所有已暂停的群。暂停期间在群里发消息只会收到一句提示。回到终端再 `/lark-bridge-on` 会**复用**原来的群（改名回 `🔗`），群已不在才新建。手动彻底删：`lark-channel-bridge detach --session <id> --delete-group`。
 
 一次性准备：
 
@@ -174,7 +178,7 @@ integrations/claude-code/install.sh
 ```
 
    它会 build 本仓库并把全局 `lark-channel-bridge` 指向这里，把 `lark-bridge-on` / `lark-bridge-off` 两个 skill 链接到 `~/.claude/skills`，往 `~/.claude/settings.json` 的 `hooks.Stop` 里加 Stop hook（会先备份），最后重启 bridge。
-2. 在和 bot 的私聊里发 `/sessions here`，把它设为推送会话。
+2. （可选）如果在和 bot 的私聊里发 `/sessions here`，建群失败时会退回到往这个私聊推送、回复推送的模式；一般不需要。
 
 <details>
 <summary>手动安装</summary>
@@ -199,9 +203,10 @@ hook 只对 attach 过的 session 生效（其余 session 只多一次文件判�
 
 | 在哪 | 做什么 |
 |---|---|
-| 终端 session 里 | `/lark-bridge-on`：绑定当前 session，之后每轮结束推送到私聊；`/lark-bridge-off`：停止推送 |
-| 飞书私聊 | 回复某条推送 = 给该 session 发消息；`/sessions`：列出这台机器上绑定的 session；回复某条推送发 `/detach`：停止该 session 的推送 |
-| 命令行 | `lark-channel-bridge attach / notify / detach / sessions`（skill 和 hook 用的就是它们） |
+| 终端 session 里 | `/lark-bridge-on`：绑定当前 session，建专属群并推送每轮回复；`/lark-bridge-off`：暂停推送（群保留，到期自动解散） |
+| session 专属群 | 直接发消息 = 给该 session 发消息（免 @）；`/detach`：暂停该 session 的推送 |
+| 飞书私聊 | `/sessions`：列出这台机器上的 session（活跃/已暂停、群 id）；`/sessions cleanup`：立即解散所有已暂停的群；`/sessions retain <天>`：设自动清理天数；旧模式下回复某条推送 = 给该 session 发消息 |
+| 命令行 | `lark-channel-bridge attach / notify / detach / sessions`（skill 和 hook 用的就是它们；`sessions --cleanup`、`sessions --retain <天>`、`detach --delete-group`） |
 
 转发用的 `claude -p` 默认就是 `claude`。想让它走别的后端（比如 DeepSeek 额度），在 `~/.lark-channel/relay-command` 里写一行 shell 前缀，转发参数会以 `"$@"` 追加在后面，每次转发都重新读取，不用重启，例如：
 
@@ -211,7 +216,7 @@ source ~/.my-rc >/dev/null 2>&1; run-claude-deepseek
 
 示例见 `integrations/claude-code/relay-command.example`。前缀要保留 bypass 权限模式（转发参数里已经带了 `--permission-mode bypassPermissions`），并且最终调用的是 Claude Code，因为送达靠的是它的 `SendMessage`。
 
-注意：终端要一直开着。终端里的 session 已经退出时，回复不会执行，飞书里只提示“终端已退出”。只转发文字，附件不转。终端 session 需要和转发用的 `claude -p` 同一类权限模式（`--dangerously-skip-permissions` / bypass），否则消息会被 Claude Code 拦下等你在终端里批准。停止推送后，之前的推送仍可回复。多台机器各跑一个 bridge（各用一个 bot）即可。
+注意：终端要一直开着。终端里的 session 已经退出时，消息不会执行，飞书里只提示“终端已退出”。只转发文字，附件不转。终端 session 需要和转发用的 `claude -p` 同一类权限模式（`--dangerously-skip-permissions` / bypass），否则消息会被 Claude Code 拦下等你在终端里批准。旧模式下暂停推送后，之前的推送仍可回复。飞书对用户可加入的群数量有上限、接口也有频率限制：一次会话一个群、暂停后到期自动解散，正常使用远低于限制；建群失败会自动退回旧模式。多台机器各跑一个 bridge（各用一个 bot）即可。
 
 本机文件（`~/.lark-channel` 可用 `LARK_CHANNEL_HOME` 改位置）：
 
@@ -220,7 +225,7 @@ source ~/.my-rc >/dev/null 2>&1; run-claude-deepseek
 | `~/.lark-channel/relay-command` | 可选，转发用的命令前缀（见上） |
 | `~/.lark-channel/attached/<session id>` | 已绑定的标记，内容是 profile 名；Stop hook 只看它 |
 | `~/.lark-channel/attached/notify-hook.log` | Stop hook 后台推送的输出 |
-| `~/.lark-channel/profiles/<profile>/attached.json` | 推送会话、已绑定的 session、推送消息到 session 的对应关系 |
+| `~/.lark-channel/profiles/<profile>/attached.json` | 已绑定的 session（状态、专属群 id、暂停时间）、保留天数 `retainDays`、旧模式的推送会话和消息对应关系 |
 | `~/.lark-channel/profiles/<profile>/attach-api.json` | 本机 attach API 的地址和 token（bridge 启动时生成） |
 
 改了本仓库代码之后，`npx -y pnpm@10.33.0 build` 再 `lark-channel-bridge restart`；全局命令软链到本仓库，不用重新安装。

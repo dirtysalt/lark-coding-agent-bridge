@@ -28,6 +28,14 @@ export interface NotifyCliOptions extends ProfileOpt {
 
 export interface DetachCliOptions extends ProfileOpt {
   session: string;
+  /** Disband the session's group right away instead of keeping it. */
+  deleteGroup?: boolean;
+}
+
+export interface SessionsCliOptions extends ProfileOpt {
+  json?: boolean;
+  cleanup?: boolean;
+  retain?: string;
 }
 
 export async function runAttach(opts: AttachCliOptions): Promise<void> {
@@ -42,11 +50,18 @@ export async function runAttach(opts: AttachCliOptions): Promise<void> {
   };
   const res = (await call(opts, 'POST', '/attach', body)) as {
     created: boolean;
-    entry: { sessionId: string; title: string };
+    mode: 'group' | 'hub';
+    entry: { sessionId: string; title: string; chatId?: string };
   };
-  console.log(
-    `✓ ${res.created ? '已绑定' : '已刷新绑定'} session ${res.entry.sessionId}（${res.entry.title}），之后每轮结束推送到飞书私聊；回复推送即给这个 session 发消息`,
-  );
+  if (res.mode === 'group') {
+    console.log(
+      `✓ ${res.created ? '已绑定' : '已刷新绑定'} session ${res.entry.sessionId}（${res.entry.title}），专属群 ${res.entry.chatId}：每轮结束推送到这个群，直接在群里发消息就会送进这个 session`,
+    );
+  } else {
+    console.log(
+      `✓ ${res.created ? '已绑定' : '已刷新绑定'} session ${res.entry.sessionId}（${res.entry.title}），之后每轮结束推送到飞书私聊；回复推送即给这个 session 发消息`,
+    );
+  }
 }
 
 export async function runNotify(opts: NotifyCliOptions): Promise<void> {
@@ -84,14 +99,42 @@ export async function runDetach(opts: DetachCliOptions): Promise<void> {
   const rootDir = resolveAppPaths({ rootDir: process.env.LARK_CHANNEL_HOME }).rootDir;
   const marker = await readFile(join(rootDir, 'attached', opts.session), 'utf8').catch(() => '');
   const profile = opts.profile ?? (marker.trim() || undefined);
-  await call({ profile }, 'POST', '/detach', { sessionId: opts.session });
-  console.log(`✓ 已解除 session ${opts.session} 的终端通知`);
+  const res = (await call({ profile }, 'POST', '/detach', {
+    sessionId: opts.session,
+    ...(opts.deleteGroup ? { deleteGroup: true } : {}),
+  })) as { entry: { chatId?: string }; groupDeleted: boolean };
+  if (opts.deleteGroup && res.groupDeleted) {
+    console.log(`✓ 已解除 session ${opts.session} 的终端通知，并解散了专属群`);
+  } else if (res.entry.chatId) {
+    console.log(`✓ 已暂停 session ${opts.session} 的推送（群 ${res.entry.chatId} 保留，到期自动解散）`);
+  } else {
+    console.log(`✓ 已解除 session ${opts.session} 的终端通知`);
+  }
 }
 
-export async function runSessions(opts: ProfileOpt & { json?: boolean }): Promise<void> {
+export async function runSessions(opts: SessionsCliOptions): Promise<void> {
+  if (opts.cleanup) {
+    const res = (await call(opts, 'POST', '/cleanup', {})) as { sessionIds: string[] };
+    console.log(res.sessionIds.length > 0 ? `✓ 已清理 ${res.sessionIds.length} 个已暂停的 session: ${res.sessionIds.join(', ')}` : '没有已暂停的 session 需要清理。');
+    return;
+  }
+  if (opts.retain !== undefined) {
+    const res = (await call(opts, 'POST', '/retain', { days: Number(opts.retain) })) as { retainDays: number };
+    console.log(`✓ 已暂停的 session 群保留 ${res.retainDays} 天后自动解散（0 = 不自动删）`);
+    return;
+  }
   const res = (await call(opts, 'GET', '/sessions')) as {
     hubChatId: string | null;
-    sessions: Array<{ sessionId: string; title: string; host: string; cwd: string; updatedAt: number }>;
+    sessions: Array<{
+      sessionId: string;
+      title: string;
+      host: string;
+      cwd: string;
+      updatedAt: number;
+      chatId?: string;
+      status?: 'active' | 'inactive';
+      detachedAt?: number;
+    }>;
   };
   if (opts.json) {
     console.log(JSON.stringify(res, null, 2));
@@ -99,7 +142,9 @@ export async function runSessions(opts: ProfileOpt & { json?: boolean }): Promis
   }
   console.log(`推送会话: ${res.hubChatId ?? '(未设置，在和 bot 的私聊里发 /sessions here)'}`);
   for (const s of res.sessions) {
-    console.log(`${s.sessionId}  ${new Date(s.updatedAt).toLocaleString()}  ${s.title}  ${s.cwd}`);
+    const state = s.status === 'inactive' ? '已暂停' : '活跃';
+    const where = s.chatId ? `群 ${s.chatId}` : '私聊回复模式';
+    console.log(`${s.sessionId}  ${state}  ${where}  ${new Date(s.updatedAt).toLocaleString()}  ${s.title}  ${s.cwd}`);
   }
 }
 

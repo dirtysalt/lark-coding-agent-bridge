@@ -115,6 +115,17 @@ async function handle(
     sendJson(res, 200, result);
     return;
   }
+  if (path === '/cleanup') {
+    sendJson(res, 200, { sessionIds: await service.cleanupInactive() });
+    return;
+  }
+  if (path === '/retain') {
+    const days = Number(body.days);
+    if (!Number.isFinite(days) || days < 0) throw new HttpError(400, 'invalid days');
+    service.setRetainDays(days);
+    sendJson(res, 200, { retainDays: service.retainDays });
+    return;
+  }
   if (path === '/notify') {
     const entry = await service.notify({
       sessionId: str('sessionId'),
@@ -124,8 +135,18 @@ async function handle(
     return;
   }
   if (path === '/detach') {
-    const entry = await service.detach(str('sessionId'));
-    sendJson(res, entry ? 200 : 404, entry ? { entry } : { error: 'not attached' });
+    const sessionId = str('sessionId');
+    const entry = await service.detach(sessionId);
+    if (!entry) {
+      sendJson(res, 404, { error: 'not attached' });
+      return;
+    }
+    if (body.deleteGroup === true) {
+      const purged = await service.purge(entry.sessionId);
+      sendJson(res, 200, { entry, groupDeleted: purged.disbanded });
+      return;
+    }
+    sendJson(res, 200, { entry, groupDeleted: false });
     return;
   }
   sendJson(res, 404, { error: 'not found' });

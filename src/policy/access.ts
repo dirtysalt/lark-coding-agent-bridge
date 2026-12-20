@@ -20,6 +20,7 @@ export interface AccessDecision {
     | 'allowed-admin'
     | 'allowed-chat'
     | 'comment-mention'
+    | 'attach-owner'
     | 'denied-user'
     | 'denied-chat'
     | 'denied-admin';

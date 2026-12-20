@@ -13,6 +13,7 @@ import { WorkspaceStore } from '../workspace/store';
 import { join } from 'node:path';
 import { AttachStore } from '../attach/store';
 import { AttachService } from '../attach/service';
+import { createChatAdmin } from '../attach/chat-admin';
 import { startAttachApi, type AttachApiHandle } from '../attach/server';
 import { preFlightChecks } from '../cli/preflight';
 import {
@@ -72,6 +73,7 @@ class ManagedProfile {
   private restarting = false;
   private attach?: AttachService;
   private attachApi?: AttachApiHandle;
+  private attachCleanupTimer?: ReturnType<typeof setInterval>;
 
   constructor(
     readonly profile: string,
@@ -159,18 +161,30 @@ class ManagedProfile {
         sessions: this.sessions,
         workspaces: this.workspaces,
         channel: () => this.bridge?.channel,
+        chatAdmin: createChatAdmin(() => this.cfg),
       });
       this.controls.attach = this.attach;
       this.attachApi = await startAttachApi(
         this.attach,
         join(this.appPaths.profileDir, 'attach-api.json'),
       );
+      // Disband paused session groups past their retain window.
+      const cleanup = () => {
+        void this.attach?.cleanupExpired().then((ids) => {
+          if (ids.length > 0) log.info('attach', 'ttl-cleanup', { profile: this.profile, removed: ids });
+        }).catch((err) => log.warn('attach', 'ttl-cleanup-failed', { err: String(err) }));
+      };
+      cleanup();
+      this.attachCleanupTimer = setInterval(cleanup, 60 * 60 * 1000);
+      this.attachCleanupTimer.unref?.();
     } catch (err) {
       log.warn('attach', 'start-failed', { profile: this.profile, err: String(err) });
     }
   }
 
   async stop(): Promise<void> {
+    if (this.attachCleanupTimer) clearInterval(this.attachCleanupTimer);
+    this.attachCleanupTimer = undefined;
     await this.attachApi?.close().catch(() => undefined);
     this.attachApi = undefined;
     await this.attach?.flush().catch(() => undefined);

@@ -19,14 +19,33 @@ export interface AttachEntry {
   updatedAt: number;
   /** Short preview of the last notification, shown by `/sessions`. */
   lastText?: string;
+  /**
+   * Dedicated Feishu group (bot + owner) this session pushes into. Absent on
+   * legacy entries, which push into `hubChatId` and route by reply chain.
+   */
+  chatId?: string;
+  /** Owner open_id invited to the group; only they are routed in it. */
+  ownerOpenId?: string;
+  /** `inactive` after detach; active (or omitted) means pushing + routing. */
+  status?: 'active' | 'inactive';
+  /** When the session was detached; drives TTL cleanup. */
+  detachedAt?: number;
 }
 
 interface AttachFile {
-  /** Chat (normally the DM with the bot) that receives pushed turns. */
+  /** Legacy fallback chat (normally the DM with the bot) for pushes. */
   hubChatId?: string;
+  /** Days to keep an inactive session's group before auto-disbanding. */
+  retainDays?: number;
   sessions: Record<string, AttachEntry>;
   /** Pushed message id → session id, oldest first; replies route by it. */
   messages: Record<string, string>;
+}
+
+export const DEFAULT_RETAIN_DAYS = 7;
+
+export function isActiveEntry(entry: AttachEntry): boolean {
+  return entry.status !== 'inactive';
 }
 
 /** Enough to route replies to anything pushed in the last few weeks. */
@@ -57,6 +76,9 @@ export class AttachStore {
       const raw = JSON.parse(await readFile(this.file, 'utf8')) as Partial<AttachFile>;
       this.data = {
         ...(typeof raw.hubChatId === 'string' ? { hubChatId: raw.hubChatId } : {}),
+        ...(typeof raw.retainDays === 'number' && Number.isFinite(raw.retainDays)
+          ? { retainDays: raw.retainDays }
+          : {}),
         sessions: raw.sessions && typeof raw.sessions === 'object' ? raw.sessions : {},
         messages: raw.messages && typeof raw.messages === 'object' ? raw.messages : {},
       };
@@ -82,11 +104,56 @@ export class AttachStore {
     return Object.values(this.data.sessions).sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
+  get retainDays(): number {
+    return this.data.retainDays ?? DEFAULT_RETAIN_DAYS;
+  }
+
+  setRetainDays(days: number): void {
+    this.data.retainDays = days;
+    this.persist();
+  }
+
+  /** Active entry bound to a dedicated group chat, if any. */
+  activeForChat(chatId: string): AttachEntry | undefined {
+    for (const entry of Object.values(this.data.sessions)) {
+      if (entry.chatId === chatId && isActiveEntry(entry)) return entry;
+    }
+    return undefined;
+  }
+
+  /** Detached entry whose group chat is still kept around, if any. */
+  inactiveForChat(chatId: string): AttachEntry | undefined {
+    for (const entry of Object.values(this.data.sessions)) {
+      if (entry.chatId === chatId && !isActiveEntry(entry)) return entry;
+    }
+    return undefined;
+  }
+
   async put(entry: AttachEntry): Promise<void> {
     this.data.sessions[entry.sessionId] = entry;
     this.persist();
-    await mkdir(this.markerDir, { recursive: true });
-    await writeFile(join(this.markerDir, entry.sessionId), `${this.profile}\n`, { mode: 0o600 });
+    await this.writeMarker(entry);
+  }
+
+  /** Flip an entry to `inactive` and drop its Stop-hook marker. */
+  async markDetached(sessionId: string, now: number): Promise<AttachEntry | undefined> {
+    const entry = this.data.sessions[sessionId];
+    if (!entry) return undefined;
+    entry.status = 'inactive';
+    entry.detachedAt = now;
+    this.persist();
+    await this.writeMarker(entry);
+    return entry;
+  }
+
+  private async writeMarker(entry: AttachEntry): Promise<void> {
+    const marker = join(this.markerDir, entry.sessionId);
+    if (isActiveEntry(entry)) {
+      await mkdir(this.markerDir, { recursive: true });
+      await writeFile(marker, `${this.profile}\n`, { mode: 0o600 });
+    } else {
+      await rm(marker, { force: true });
+    }
   }
 
   touch(sessionId: string, lastText: string): void {

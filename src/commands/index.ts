@@ -409,22 +409,52 @@ async function handleSessions(args: string, ctx: CommandContext): Promise<void> 
     );
     return;
   }
+  if (sub === 'cleanup') {
+    const removed = await attach.cleanupInactive();
+    await reply(
+      ctx,
+      removed.length > 0
+        ? `✓ 已清理 ${removed.length} 个已暂停的 session，群已解散：\n${removed.map((id) => `- \`${id}\``).join('\n')}`
+        : '没有已暂停的 session 需要清理。',
+    );
+    return;
+  }
+  if (sub === 'retain' || sub.startsWith('retain ')) {
+    const raw = sub.slice('retain'.length).trim();
+    const days = Number(raw);
+    if (!raw || !Number.isFinite(days) || days < 0) {
+      await reply(ctx, `当前保留 ${attach.retainDays} 天（暂停后超过这个时间自动解散群，0 = 不自动删）。用法：\`/sessions retain 7\``);
+      return;
+    }
+    attach.setRetainDays(days);
+    await reply(ctx, days === 0 ? '✓ 已关闭自动清理（暂停的 session 群会一直保留）。' : `✓ 已暂停的 session 群保留 ${days} 天后自动解散。`);
+    return;
+  }
   if (sub) {
-    await reply(ctx, '用法：`/sessions` 列出已绑定的终端 session；`/sessions here` 把当前私聊设为推送会话。');
+    await reply(
+      ctx,
+      '用法：`/sessions` 列出终端 session；`/sessions here` 把当前私聊设为推送会话（旧的回复模式）；`/sessions cleanup` 立即清理已暂停的 session 和群；`/sessions retain <天>` 设置自动清理天数。',
+    );
     return;
   }
   const entries = attach.list();
   const hubLine = attach.hubChatId
     ? `推送会话：${attach.hubChatId === ctx.msg.chatId ? '当前私聊' : attach.hubChatId}`
-    : '推送会话：未设置（在和 bot 的私聊里发 `/sessions here`）';
+    : '推送会话：未设置（有专属群的 session 不需要）';
   if (entries.length === 0) {
     await reply(ctx, `${hubLine}\n还没有绑定的终端 session。`);
     return;
   }
   const lines = entries.map((e) => {
-    const here = e.scope === ctx.scope ? ' ← 当前回复的' : '';
+    const here = e.scope === ctx.scope ? ' ← 当前的' : '';
+    const active = e.status !== 'inactive';
+    const state = active
+      ? e.chatId
+        ? `🔗 活跃 · 群 \`${e.chatId}\``
+        : '🔗 活跃 · 私聊回复模式'
+      : `⏸ 已暂停${e.detachedAt ? `（${formatRelTime(e.detachedAt)}，保留 ${attach.retainDays} 天）` : ''}${e.chatId ? ` · 群 \`${e.chatId}\`` : ''}`;
     const preview = e.lastText ? `\n  > ${e.lastText.replace(/\s+/g, ' ').slice(0, 80)}` : '';
-    return `- \`${e.sessionId}\` **${e.title}** · \`${e.host}\` · ${formatRelTime(e.updatedAt)}${here}\n  \`${e.cwd}\`${preview}`;
+    return `- \`${e.sessionId}\` **${e.title}** · \`${e.host}\` · ${formatRelTime(e.updatedAt)} · ${state}${here}\n  \`${e.cwd}\`${preview}`;
   });
   await reply(ctx, [hubLine, `共 ${entries.length} 个：`, ...lines].join('\n'));
 }
@@ -454,7 +484,9 @@ async function handleDetach(args: string, ctx: CommandContext): Promise<void> {
   }
   await reply(
     ctx,
-    `✓ 已停止推送 \`${entry.sessionId}\`。之前的推送仍可回复，终端开着时会送进这个 session。`,
+    entry.chatId
+      ? `✓ 已暂停 \`${entry.sessionId}\` 的推送。群已改名「⏸」并保留，${attach.retainDays} 天后自动解散（\`/sessions cleanup\` 可立即清理）；终端里再 \`/lark-bridge-on\` 会恢复这个群。`
+      : `✓ 已停止推送 \`${entry.sessionId}\`。之前的推送仍可回复，终端开着时会送进这个 session。`,
   );
 }
 

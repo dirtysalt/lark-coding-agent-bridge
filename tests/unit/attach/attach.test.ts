@@ -135,6 +135,162 @@ describe('AttachService', () => {
   });
 });
 
+describe('AttachService with dedicated groups', () => {
+  afterEach(async () => {
+    for (const c of cleanups.splice(0)) await c();
+  });
+
+  async function setupGroup() {
+    const dir = await tempDir();
+    const cwd = await tempDir();
+    const store = new AttachStore(join(dir, 'attached.json'), join(dir, 'attached'), 'claude');
+    const sessions = new SessionStore(join(dir, 'sessions.json'));
+    const workspaces = new WorkspaceStore(join(dir, 'workspaces.json'));
+    let n = 0;
+    const send = vi.fn(async () => ({ messageId: `om_${++n}` }));
+    let groups = 0;
+    const liveChats = new Set<string>();
+    const createChat = vi.fn(async () => {
+      const chatId = `oc_group_${++groups}`;
+      liveChats.add(chatId);
+      return { chatId };
+    });
+    const getAppInfo = vi.fn(async () => ({ ownerId: 'ou_owner' }));
+    const getChatInfo = vi.fn(async (chatId: string) => {
+      if (!liveChats.has(chatId)) throw new Error('not found');
+      return { chatId, name: 'x', chatMode: 'group' as const };
+    });
+    const fetchRawMessage = vi.fn(async () => [{ root_id: 'om_2', parent_id: 'om_user' }]);
+    const channel = { send, fetchRawMessage, createChat, getAppInfo, getChatInfo } as unknown as LarkChannel;
+    const renameChat = vi.fn(async () => undefined);
+    const disbandChat = vi.fn(async (chatId: string) => {
+      liveChats.delete(chatId);
+    });
+    const canReceiveGroupMessages = vi.fn(async () => true);
+    const chatAdmin = { renameChat, disbandChat, canReceiveGroupMessages };
+    const findLive = vi.fn(async (sessionId: string) =>
+      sessionId === 'abcdabcd-name' ? { pid: 1, name: 'ryan/live-name' } : undefined,
+    );
+    const service = new AttachService({
+      store,
+      sessions,
+      workspaces,
+      channel: () => channel,
+      chatAdmin,
+      findLive,
+      host: 'mac',
+    });
+    cleanups.unshift(async () => {
+      await Promise.all([store.flush(), sessions.flush(), workspaces.flush()]);
+    });
+    return { dir, cwd, store, send, createChat, renameChat, disbandChat, canReceiveGroupMessages, liveChats, service };
+  }
+
+  it('creates a group per session and routes any message in it to the session', async () => {
+    const { service, cwd, send, createChat, renameChat } = await setupGroup();
+    const sid = 'eeeeeeee-1111-2222-3333-444444444444';
+    const res = await service.attach({ sessionId: sid, cwd, title: 'fix bug' });
+    expect(res.mode).toBe('group');
+    expect(res.entry.chatId).toBe('oc_group_1');
+    expect(res.entry.status).toBe('active');
+    expect(createChat).toHaveBeenCalledWith(
+      expect.objectContaining({ name: '🔗 fix bug', inviteUserIds: ['ou_owner'], userIdType: 'open_id' }),
+    );
+    expect(send).toHaveBeenCalledWith('oc_group_1', {
+      markdown: expect.stringContaining(`[${sid} · fix bug]`),
+    });
+    expect(renameChat).not.toHaveBeenCalled();
+
+    // Any plain message in the group — no reply chain, no @ — runs in the session scope.
+    expect(service.scopeForMessage({ chatId: 'oc_group_1' })).toBe(`attach:${sid}`);
+    expect(service.scopeForMessage({ chatId: 'oc_other' })).toBeUndefined();
+    expect(service.activeEntryForChat('oc_group_1')?.sessionId).toBe(sid);
+    expect(service.activeEntryForChat('oc_other')).toBeUndefined();
+  });
+
+  it('detach keeps the group (renamed, history intact); re-attach reuses it', async () => {
+    const { service, cwd, dir, send, createChat, renameChat, disbandChat } = await setupGroup();
+    const sid = 'ffffffff-1111';
+    await service.attach({ sessionId: sid, cwd, title: 'fix bug' });
+
+    const detached = await service.detach(sid);
+    expect(detached?.status).toBe('inactive');
+    expect(detached?.chatId).toBe('oc_group_1');
+    expect(disbandChat).not.toHaveBeenCalled();
+    expect(renameChat).toHaveBeenLastCalledWith('oc_group_1', '⏸ fix bug');
+    expect(send).toHaveBeenLastCalledWith('oc_group_1', { markdown: expect.stringContaining('已暂停推送') });
+    await expect(stat(join(dir, 'attached', sid))).rejects.toThrow();
+    await expect(service.notify({ sessionId: sid, text: 'x' })).rejects.toThrow(/已解除绑定/);
+    expect(service.scopeForMessage({ chatId: 'oc_group_1' })).toBeUndefined();
+    expect(service.inactiveEntryForChat('oc_group_1')?.sessionId).toBe(sid);
+
+    const again = await service.attach({ sessionId: sid, cwd, title: 'fix bug' });
+    expect(again.mode).toBe('group');
+    expect(again.created).toBe(false);
+    expect(again.entry.chatId).toBe('oc_group_1');
+    expect(again.entry.status).toBe('active');
+    expect(createChat).toHaveBeenCalledTimes(1);
+    expect(renameChat).toHaveBeenLastCalledWith('oc_group_1', '🔗 fix bug');
+    expect(await readFile(join(dir, 'attached', sid), 'utf8')).toBe('claude\n');
+    expect(service.scopeForMessage({ chatId: 'oc_group_1' })).toBe(`attach:${sid}`);
+  });
+
+  it('TTL cleanup disbands only inactive groups past retainDays', async () => {
+    const { service, cwd, store, disbandChat } = await setupGroup();
+    const sidA = 'aaaaaaaa-ttl1';
+    const sidB = 'bbbbbbbb-ttl2';
+    await service.attach({ sessionId: sidA, cwd, title: 'a' });
+    await service.attach({ sessionId: sidB, cwd, title: 'b' });
+    const t0 = Date.now();
+    await service.detach(sidA);
+    // sidA detachedAt is ~now; simulate age by editing the store entry directly.
+    store.get(sidA)!.detachedAt = t0 - 8 * 24 * 60 * 60 * 1000;
+    await service.detach(sidB);
+
+    const removed = await service.cleanupExpired(t0);
+    expect(removed).toEqual([sidA]);
+    expect(disbandChat).toHaveBeenCalledWith('oc_group_1');
+    expect(store.get(sidA)).toBeUndefined();
+    expect(store.get(sidB)?.status).toBe('inactive');
+
+    // retainDays=0 disables automatic cleanup.
+    service.setRetainDays(0);
+    expect(await service.cleanupExpired(t0 + 365 * 24 * 60 * 60 * 1000)).toEqual([]);
+    // manual cleanup removes the rest.
+    expect(await service.cleanupInactive()).toEqual([sidB]);
+    expect(store.get(sidB)).toBeUndefined();
+  });
+
+  it('defaults the title to the session name Claude Code registered and warns when the app lacks group_msg scope', async () => {
+    const { service, cwd, send, createChat, canReceiveGroupMessages } = await setupGroup();
+    canReceiveGroupMessages.mockResolvedValueOnce(false);
+    const sid = 'abcdabcd-name';
+    const res = await service.attach({ sessionId: sid, cwd });
+    expect(res.entry.title).toBe('ryan/live-name');
+    expect(createChat).toHaveBeenCalledWith(expect.objectContaining({ name: '🔗 ryan/live-name' }));
+    expect(send).toHaveBeenLastCalledWith('oc_group_1', {
+      markdown: expect.stringContaining('im:message.group_msg'),
+    });
+  });
+
+  it('purge disbands the group and forgets the session; falls back to hub when group creation fails', async () => {
+    const { service, cwd, createChat, disbandChat, send } = await setupGroup();
+    const sid = 'cccccccc-group';
+    await service.attach({ sessionId: sid, cwd, title: 'c' });
+    const purged = await service.purge(sid);
+    expect(purged.disbanded).toBe(true);
+    expect(disbandChat).toHaveBeenCalledWith('oc_group_1');
+    expect(service.get(sid)).toBeUndefined();
+
+    createChat.mockRejectedValueOnce(new Error('no im:chat scope'));
+    service.setHub('oc_dm');
+    const fallback = await service.attach({ sessionId: 'dddddddd-hub', cwd, title: 'd' });
+    expect(fallback.mode).toBe('hub');
+    expect(fallback.entry.chatId).toBeUndefined();
+    expect(send).toHaveBeenLastCalledWith('oc_dm', { markdown: expect.stringContaining('已绑定') });
+  });
+});
+
 describe('findLiveClaudeSession', () => {
   afterEach(async () => {
     for (const c of cleanups.splice(0)) await c();

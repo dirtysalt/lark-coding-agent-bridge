@@ -189,10 +189,11 @@ program
 
 program
   .command('detach')
-  .description('Stop pushing terminal turns of a session')
+  .description('Pause pushing terminal turns of a session (its group is kept; auto-disbanded after retainDays)')
   .requiredOption('--session <id>', 'Claude Code session id (UUID)')
+  .option('--delete-group', 'disband the session group immediately instead of keeping it')
   .option('--profile <name>', 'profile name (default: the one the session is attached to)')
-  .action(async (opts: { session: string; profile?: string }) => {
+  .action(async (opts: { session: string; deleteGroup?: boolean; profile?: string }) => {
     await runDetach(opts);
   });
 
@@ -201,7 +202,9 @@ program
   .description('List attached terminal sessions')
   .option('--profile <name>', 'profile name (defaults to active profile)')
   .option('--json', 'print raw JSON')
-  .action(async (opts: { profile?: string; json?: boolean }) => {
+  .option('--cleanup', 'disband all paused sessions\' groups now')
+  .option('--retain <days>', 'days to keep a paused session group before auto-disband (0 = never)')
+  .action(async (opts: { profile?: string; json?: boolean; cleanup?: boolean; retain?: string }) => {
     await runSessions(opts);
   });
 

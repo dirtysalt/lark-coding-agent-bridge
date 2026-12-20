@@ -45,7 +45,7 @@ import {
   toPolicyAttachment,
   toPromptAttachment,
 } from '../media/attachment';
-import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
+import { canUseDm, canUseGroup, requireMentionForChat, type AccessDecision } from '../policy/access';
 import { MeetingManager } from '../meeting/manager';
 import type { VcRequestClient } from '../meeting/api';
 import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrator';
@@ -562,6 +562,25 @@ function startKnownChatsRefreshTimer(
   };
 }
 
+const inactiveAttachHintAt = new Map<string, number>();
+
+async function sendInactiveAttachHint(
+  channel: LarkChannel,
+  chatId: string,
+  replyToMessageId: string,
+  sessionId: string,
+): Promise<void> {
+  const last = inactiveAttachHintAt.get(chatId) ?? 0;
+  if (Date.now() - last < 5 * 60_000) return;
+  inactiveAttachHintAt.set(chatId, Date.now());
+  const text = `⏸ 这个 session（\`${sessionId}\`）的推送已暂停（/lark-bridge-off）。回到终端重新执行 \`/lark-bridge-on\` 可恢复。`;
+  try {
+    await channel.send(chatId, { text }, { replyTo: replyToMessageId });
+  } catch {
+    await channel.send(chatId, { text });
+  }
+}
+
 async function sendNonAllowedGroupHint(
   channel: LarkChannel,
   chatId: string,
@@ -692,6 +711,10 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const attachedScope = controls.attach?.scopeForMessage(emsg);
   const scope = attachedScope
     ?? (chatMode === 'topic' && threadId ? `${msg.chatId}:${threadId}` : msg.chatId);
+  // A session's dedicated attach group (see src/attach): the owner invited
+  // there can talk without @ and regardless of the allowed-chats list.
+  const attachEntry = controls.attach?.activeEntryForChat(msg.chatId);
+  const inAttachGroup = Boolean(attachEntry && attachEntry.ownerOpenId === msg.senderId);
   log.info('intake', 'enter', {
     scope,
     chatType: msg.chatType,
@@ -704,8 +727,22 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     resources: msg.resources.length,
   });
 
-  const accessDecision =
-    msg.chatType === 'p2p'
+  // A kept-but-ended attach group: tell the owner it is paused instead of
+  // silently dropping (or running it against the bot's own session).
+  if (controls.attach && !attachEntry) {
+    const ended = controls.attach.inactiveEntryForChat(msg.chatId);
+    if (ended && ended.ownerOpenId === msg.senderId) {
+      log.info('intake', 'skip-inactive-attach-chat', { scope, sessionId: ended.sessionId });
+      await sendInactiveAttachHint(channel, msg.chatId, msg.messageId, ended.sessionId).catch((err) =>
+        log.warn('intake', 'inactive-attach-hint-failed', { err: String(err) }),
+      );
+      return;
+    }
+  }
+
+  const accessDecision: AccessDecision = inAttachGroup
+    ? { ok: true, reason: 'attach-owner' }
+    : msg.chatType === 'p2p'
       ? canUseDm(controls.profileConfig, controls, msg.senderId)
       : canUseGroup(controls.profileConfig, controls, msg.chatId, msg.senderId);
   if (!accessDecision.ok) {
@@ -733,6 +770,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   // targeted or undirected chatter.
   if (
     msg.chatType !== 'p2p' &&
+    !inAttachGroup &&
     requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId) &&
     !msg.mentionedBot
   ) {

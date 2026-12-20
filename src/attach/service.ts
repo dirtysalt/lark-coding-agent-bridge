@@ -5,11 +5,23 @@ import { resolveWorkingDirectory } from '../policy/workspace';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 import { HttpError } from '../ui/http';
-import { attachScope, type AttachEntry, type AttachStore } from './store';
+import type { ChatAdmin } from './chat-admin';
+import { attachScope, isActiveEntry, type AttachEntry, type AttachStore } from './store';
 import { findLiveClaudeSession, relayViaCourier, type RelayResult } from './relay';
 import { truncateForNotify } from './transcript';
 
 const SESSION_ID_RE = /^[0-9a-zA-Z][0-9a-zA-Z_-]{7,127}$/;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Group name for an active session; the 🔗 prefix makes state visible in the chat list. */
+function activeGroupName(title: string): string {
+  return `🔗 ${title}`.slice(0, 60);
+}
+
+/** Renamed on detach so ended sessions are recognizable. */
+function endedGroupName(title: string): string {
+  return `⏸ ${title}`.slice(0, 60);
+}
 
 export interface AttachInput {
   sessionId: string;
@@ -27,6 +39,8 @@ export interface AttachServiceDeps {
   /** Injectable for tests; defaults to the real lookup / courier. */
   findLive?: typeof findLiveClaudeSession;
   relay?: typeof relayViaCourier;
+  /** Raw chat rename / disband calls; omitted in tests = no-op. */
+  chatAdmin?: ChatAdmin;
   sessions: SessionStore;
   workspaces: WorkspaceStore;
   /** Late-bound: the channel is replaced on in-process restart. */
@@ -35,14 +49,19 @@ export interface AttachServiceDeps {
 }
 
 /**
- * Push terminal-started agent sessions into one hub chat (normally the DM
- * with the bot) and route replies back to them.
+ * Attach a terminal-started agent session to Feishu.
  *
- * Every pushed message is tagged with the full session id and remembered.
- * A message whose reply chain (`rootId` / `replyToMessageId`) points at a
- * pushed message runs in scope `attach:<sessionId>`, which is bound to the
- * session + cwd, so the normal run path resumes exactly that session. Plain
- * messages (not replies) keep the chat's own session as before.
+ * Preferred: each attached session gets its own private group (bot + app
+ * owner). Every turn is pushed there, and any message in that group is routed
+ * into the session (scope `attach:<sessionId>`), no reply chain or `@` needed.
+ *
+ * `/lark-bridge-off` (detach) only pauses pushing/routing: the group is kept
+ * (renamed `⏸ …`) so history stays available, and is disbanded automatically
+ * after `retainDays` (default 7) unless cleaned up earlier.
+ *
+ * Legacy mode (entries without `chatId`, or when group creation fails): turns
+ * are pushed to the hub DM, and a message whose reply chain points at a pushed
+ * message resumes that session; plain messages keep the chat's own session.
  */
 export class AttachService {
   private readonly host: string;
@@ -59,6 +78,14 @@ export class AttachService {
     this.deps.store.setHub(chatId);
   }
 
+  get retainDays(): number {
+    return this.deps.store.retainDays;
+  }
+
+  setRetainDays(days: number): void {
+    this.deps.store.setRetainDays(days);
+  }
+
   list(): AttachEntry[] {
     return this.deps.store.list();
   }
@@ -67,11 +94,23 @@ export class AttachService {
     return this.deps.store.get(sessionId);
   }
 
+  /** Active session whose dedicated group this chat is, if any. */
+  activeEntryForChat(chatId: string): AttachEntry | undefined {
+    return this.deps.store.activeForChat(chatId);
+  }
+
+  /** Detached session whose kept group this chat is, if any. */
+  inactiveEntryForChat(chatId: string): AttachEntry | undefined {
+    return this.deps.store.inactiveForChat(chatId);
+  }
+
   /**
-   * Scope override for an inbound message: the attached session it replies
-   * to, if any. Works after `/detach` too — detach only stops pushes.
+   * Scope override for an inbound message: its dedicated group (active), or —
+   * legacy hub mode — the attached session its reply chain points at.
    */
   scopeForMessage(msg: Pick<NormalizedMessage, 'chatId' | 'rootId' | 'replyToMessageId'>): string | undefined {
+    const byChat = this.deps.store.activeForChat(msg.chatId);
+    if (byChat) return attachScope(byChat.sessionId);
     if (!this.deps.store.hubChatId || msg.chatId !== this.deps.store.hubChatId) return undefined;
     for (const id of [msg.replyToMessageId, msg.rootId]) {
       if (!id) continue;
@@ -87,6 +126,8 @@ export class AttachService {
    * the API for clicks inside the hub chat.
    */
   async scopeForCarrier(chatId: string, messageId: string): Promise<string | undefined> {
+    const byChat = this.deps.store.activeForChat(chatId);
+    if (byChat) return attachScope(byChat.sessionId);
     if (!this.deps.store.hubChatId || chatId !== this.deps.store.hubChatId) return undefined;
     const direct = this.deps.store.sessionForMessage(messageId);
     if (direct) return attachScope(direct);
@@ -100,46 +141,108 @@ export class AttachService {
     }
   }
 
-  async attach(input: AttachInput): Promise<{ entry: AttachEntry; created: boolean }> {
+  async attach(input: AttachInput): Promise<{ entry: AttachEntry; created: boolean; mode: 'group' | 'hub' }> {
     const sessionId = input.sessionId.trim();
     if (!SESSION_ID_RE.test(sessionId)) throw new HttpError(400, `invalid session id: ${sessionId}`);
     const workspace = await resolveWorkingDirectory(input.cwd);
     if (!workspace.ok) throw new HttpError(400, workspace.userVisible);
     const cwd = workspace.cwdRealpath;
-    const hub = this.requireHub();
 
     const existing = this.deps.store.get(sessionId);
+    // Prefer the session name Claude Code registered (what SendMessage uses);
+    // only look it up when the caller did not give a title.
+    const live = (input.title ?? '').trim()
+      ? undefined
+      : await (this.deps.findLive ?? findLiveClaudeSession)(sessionId).catch(() => undefined);
+    const title = (input.title ?? '').trim() || live?.name || existing?.title || defaultTitle(cwd);
     const now = Date.now();
+
+    // Reuse this session's existing group (re-attaching after detach) when it
+    // still exists; otherwise create a fresh one. Any failure falls back to
+    // the legacy hub chat if one is set.
+    let chatId = existing?.chatId && existing.ownerOpenId ? existing.chatId : undefined;
+    let ownerOpenId = existing?.ownerOpenId;
+    if (chatId && !(await this.chatExists(chatId))) chatId = undefined;
+    if (!chatId) {
+      const created = await this.tryCreateGroup(title, sessionId, cwd);
+      if (created) {
+        chatId = created.chatId;
+        ownerOpenId = created.ownerOpenId;
+      }
+    }
+    const mode: 'group' | 'hub' = chatId ? 'group' : 'hub';
+    if (!chatId && !this.deps.store.hubChatId) {
+      throw new HttpError(
+        409,
+        '建不了专属群（bot 需要 `im:chat` 权限），也没有设置推送会话：在和 bot 的私聊里发 `/sessions here` 后再试。',
+      );
+    }
+
     const entry: AttachEntry = {
       sessionId,
       cwd,
-      title: (input.title ?? '').trim() || existing?.title || defaultTitle(cwd),
+      title,
       scope: attachScope(sessionId),
       host: this.host,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       ...(existing?.lastText ? { lastText: existing.lastText } : {}),
+      ...(chatId ? { chatId, status: 'active' as const } : {}),
+      ...(ownerOpenId ? { ownerOpenId } : {}),
     };
     this.bind(entry);
     await this.deps.store.put(entry);
-    await this.push(hub, entry, [
-      `🔗 **已绑定** \`${this.host}\` · \`${cwd}\``,
-      '回复这条消息（或之后这个 session 推来的任何一条），就会送进终端里开着的这个 session；直接发的新消息不受影响。',
-      '终端里会显示 `Message from @lark-bridge`。终端退出后回复不会执行。',
-    ].join('\n'));
-    log.info('attach', 'attached', { sessionId, cwd, created: !existing });
-    return { entry, created: !existing };
+
+    if (entry.chatId) {
+      // Reused group: restore the active name (title may have changed too).
+      if (existing?.chatId === entry.chatId && (existing.status === 'inactive' || existing.title !== title)) {
+        await this.renameGroup(entry.chatId, activeGroupName(title));
+      }
+      const canReceiveAll = await this.canReceiveGroupMessages(entry.chatId);
+      await this.push(
+        entry.chatId,
+        entry,
+        [
+          `🔗 **已绑定** \`${this.host}\` · \`${cwd}\``,
+          '这个群只接这一个终端 session：**直接在这里发消息**就会送进终端里开着的 session，不用回复某条消息，也不用 @ 我。',
+          '终端里会显示 `Message from @lark-bridge`。终端退出后消息不会执行。',
+          `终端里执行 \`/lark-bridge-off\` 暂停推送（群保留，${this.retainDays} 天后自动清理）。`,
+          ...(canReceiveAll
+            ? []
+            : [
+                '⚠️ 当前应用没有 `im:message.group_msg` 权限，飞书不会把群里不带 @ 的消息发给 bot：先 **@我** 发消息即可用；或在开放平台给应用开通该权限（敏感权限，需管理员审批）后就能直接发。',
+              ]),
+        ].join('\n'),
+      ).catch((err) => {
+        log.warn('attach', 'welcome-push-failed', { sessionId, err: String(err) });
+      });
+    } else {
+      await this.push(
+        this.requireHub(),
+        entry,
+        [
+          `🔗 **已绑定** \`${this.host}\` · \`${cwd}\``,
+          '回复这条消息（或之后这个 session 推来的任何一条），就会送进终端里开着的这个 session；直接发的新消息不受影响。',
+          '终端里会显示 `Message from @lark-bridge`。终端退出后回复不会执行。',
+        ].join('\n'),
+      );
+    }
+    log.info('attach', 'attached', { sessionId, cwd, created: !existing, mode, chatId });
+    return { entry, created: !existing, mode };
   }
 
   async notify(input: NotifyInput): Promise<AttachEntry> {
     const entry = this.deps.store.get(input.sessionId.trim());
     if (!entry) throw new HttpError(404, `session ${input.sessionId} 没有绑定`);
+    if (!isActiveEntry(entry)) {
+      throw new HttpError(409, `session ${entry.sessionId} 已解除绑定（/lark-bridge-off），先重新 /lark-bridge-on`);
+    }
     const text = truncateForNotify(input.text.trim());
     if (!text) return entry;
     // The local session just produced this turn, so it is the one a reply
     // should continue (the scope may have been /new'ed meanwhile).
     this.bind(entry);
-    await this.push(this.requireHub(), entry, text);
+    await this.push(entry.chatId ?? this.requireHub(), entry, text);
     this.deps.store.touch(entry.sessionId, text.slice(0, 120));
     return entry;
   }
@@ -157,18 +260,164 @@ export class AttachService {
     return result;
   }
 
+  /**
+   * Stop pushing/routing. A session with its own group keeps the group
+   * (renamed `⏸ …`, disbanded later by TTL/cleanup); legacy hub entries are
+   * removed outright as before.
+   */
   async detach(sessionId: string): Promise<AttachEntry | undefined> {
-    const entry = await this.deps.store.remove(sessionId.trim());
-    if (entry) log.info('attach', 'detached', { sessionId: entry.sessionId });
-    return entry;
+    const id = sessionId.trim();
+    const entry = this.deps.store.get(id);
+    if (!entry) return undefined;
+    if (!entry.chatId) {
+      const removed = await this.deps.store.remove(id);
+      if (removed) log.info('attach', 'detached', { sessionId: removed.sessionId, mode: 'hub' });
+      return removed;
+    }
+    const now = Date.now();
+    const detached = await this.deps.store.markDetached(id, now);
+    if (!detached) return undefined;
+    await this.renameGroup(entry.chatId, endedGroupName(entry.title));
+    const channel = this.deps.channel();
+    if (channel) {
+      await channel
+        .send(entry.chatId, {
+          markdown: [
+            `⏸ **已暂停推送** \`${entry.sessionId}\`（${entry.title}）`,
+            `终端里再执行 \`/lark-bridge-on\` 会重新启用这个群；不再需要的话，${this.retainDays} 天后自动解散，或在绑定的私聊里发 \`/sessions cleanup\` 立即清理。`,
+            '在这里发消息不会再送进终端。',
+          ].join('\n'),
+        })
+        .catch((err) => log.warn('attach', 'detach-note-failed', { sessionId: id, err: String(err) }));
+    }
+    log.info('attach', 'detached', { sessionId: id, mode: 'group', chatId: entry.chatId });
+    return detached;
+  }
+
+  /** Disband one session's group immediately and forget it. */
+  async purge(sessionId: string): Promise<{ entry: AttachEntry; disbanded: boolean }> {
+    const id = sessionId.trim();
+    const entry = this.deps.store.get(id);
+    if (!entry) throw new HttpError(404, `session ${id} 没有绑定`);
+    let disbanded = false;
+    if (entry.chatId) {
+      disbanded = await this.disbandGroup(entry.chatId);
+    }
+    await this.deps.store.remove(id);
+    log.info('attach', 'purged', { sessionId: id, chatId: entry.chatId, disbanded });
+    return { entry, disbanded };
+  }
+
+  /** Disband every inactive session's group now. Returns purged session ids. */
+  async cleanupInactive(): Promise<string[]> {
+    const removed: string[] = [];
+    for (const entry of this.deps.store.list()) {
+      if (isActiveEntry(entry)) continue;
+      const ok = await this.tryPurge(entry);
+      if (ok) removed.push(entry.sessionId);
+    }
+    return removed;
+  }
+
+  /** Disband inactive groups older than `retainDays` (0 disables). */
+  async cleanupExpired(now = Date.now()): Promise<string[]> {
+    const days = this.deps.store.retainDays;
+    if (!(days > 0)) return [];
+    const cutoff = now - days * DAY_MS;
+    const removed: string[] = [];
+    for (const entry of this.deps.store.list()) {
+      if (isActiveEntry(entry)) continue;
+      if (!entry.detachedAt || entry.detachedAt > cutoff) continue;
+      const ok = await this.tryPurge(entry);
+      if (ok) removed.push(entry.sessionId);
+    }
+    return removed;
   }
 
   flush(): Promise<void> {
     return this.deps.store.flush();
   }
 
-  private async push(hub: string, entry: AttachEntry, body: string): Promise<void> {
-    const sent = await this.requireChannel().send(hub, {
+  private async tryPurge(entry: AttachEntry): Promise<boolean> {
+    try {
+      if (entry.chatId) await this.disbandGroup(entry.chatId);
+      await this.deps.store.remove(entry.sessionId);
+      log.info('attach', 'cleanup-removed', { sessionId: entry.sessionId, chatId: entry.chatId });
+      return true;
+    } catch (err) {
+      log.warn('attach', 'cleanup-failed', { sessionId: entry.sessionId, err: String(err) });
+      return false;
+    }
+  }
+
+  /** Disband a group; if it is already gone (or we can't tell), still report success. */
+  private async disbandGroup(chatId: string): Promise<boolean> {
+    if (!(await this.chatExists(chatId))) return false;
+    if (!this.deps.chatAdmin) {
+      throw new Error('chatAdmin unavailable: cannot disband group');
+    }
+    await this.deps.chatAdmin.disbandChat(chatId);
+    return true;
+  }
+
+  private async chatExists(chatId: string): Promise<boolean> {
+    const channel = this.deps.channel();
+    if (!channel || typeof channel.getChatInfo !== 'function') return true;
+    try {
+      await channel.getChatInfo(chatId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async renameGroup(chatId: string, name: string): Promise<void> {
+    if (!this.deps.chatAdmin) return;
+    await this.deps.chatAdmin.renameChat(chatId, name).catch((err) => {
+      log.warn('attach', 'chat-rename-failed', { chatId, name, err: String(err) });
+    });
+  }
+
+  private async canReceiveGroupMessages(chatId: string): Promise<boolean> {
+    if (!this.deps.chatAdmin) return true;
+    try {
+      return await this.deps.chatAdmin.canReceiveGroupMessages(chatId);
+    } catch {
+      return true;
+    }
+  }
+
+  private async tryCreateGroup(
+    title: string,
+    sessionId: string,
+    cwd: string,
+  ): Promise<{ chatId: string; ownerOpenId: string } | undefined> {
+    const channel = this.deps.channel();
+    if (!channel || typeof channel.createChat !== 'function' || typeof channel.getAppInfo !== 'function') {
+      return undefined;
+    }
+    try {
+      const info = await channel.getAppInfo({ lang: 'zh_cn', userIdType: 'open_id' });
+      const owner = info?.ownerId;
+      if (!owner) {
+        log.warn('attach', 'group-create-skipped', { reason: 'no ownerId' });
+        return undefined;
+      }
+      const { chatId } = await channel.createChat({
+        name: activeGroupName(title),
+        description: `lark-bridge ${sessionId} · ${cwd}`.slice(0, 100),
+        inviteUserIds: [owner],
+        userIdType: 'open_id',
+      });
+      return { chatId, ownerOpenId: owner };
+    } catch (err) {
+      log.warn('attach', 'group-create-failed', { sessionId, err: String(err) });
+      return undefined;
+    }
+  }
+
+  private async push(chatId: string, entry: AttachEntry, body: string): Promise<void> {
+    const sent = await this.requireChannel().send(chatId, {
       markdown: `**[${entry.sessionId} · ${entry.title}]**\n\n${body}`,
     });
     this.deps.store.recordMessage(sent.messageId, entry.sessionId);
