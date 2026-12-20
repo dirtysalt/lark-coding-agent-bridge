@@ -177,7 +177,7 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 integrations/claude-code/install.sh
 ```
 
-   它会 build 本仓库并把全局 `lark-channel-bridge` 指向这里，把 `lark-bridge-on` / `lark-bridge-off` 两个 skill 链接到 `~/.claude/skills`，往 `~/.claude/settings.json` 的 `hooks.Stop` 里加 Stop hook（会先备份），最后重启 bridge。
+   它会 build 本仓库并把全局 `lark-channel-bridge` 指向这里，往 `~/.claude/settings.json` 的 `hooks.Stop` 里加 Stop hook（会先备份），最后重启 bridge。`lark-bridge-on` / `lark-bridge-off` 两个 skill 单独安装（脚本不再自动链接；仓库里的 `integrations/claude-code/skills/` 可供参考或手动复制到自己的 skills 目录）。
 2. （可选）如果在和 bot 的私聊里发 `/sessions here`，建群失败时会退回到往这个私聊推送、回复推送的模式；一般不需要。
 
 <details>
@@ -185,8 +185,8 @@ integrations/claude-code/install.sh
 
 ```bash
 mkdir -p ~/.claude/skills
-ln -s "$PWD/integrations/claude-code/skills/lark-bridge-on"  ~/.claude/skills/lark-bridge-on
-ln -s "$PWD/integrations/claude-code/skills/lark-bridge-off" ~/.claude/skills/lark-bridge-off
+cp -R "$PWD/integrations/claude-code/skills/lark-bridge-on"  ~/.claude/skills/lark-bridge-on
+cp -R "$PWD/integrations/claude-code/skills/lark-bridge-off" ~/.claude/skills/lark-bridge-off
 ```
 
 然后在 `~/.claude/settings.json` 的 `hooks.Stop` 里加一个命令（路径换成本仓库的绝对路径）：

@@ -4,9 +4,9 @@
 #   integrations/claude-code/install.sh
 #
 # 1. builds this repo and points the global `lark-channel-bridge` at it
-# 2. links the lark-bridge-on / lark-bridge-off skills into ~/.claude/skills
-# 3. adds the Stop hook to ~/.claude/settings.json (idempotent, backup kept)
-# 4. restarts (or starts) the bridge
+# 2. adds the Stop hook to ~/.claude/settings.json (idempotent, backup kept)
+# 3. restarts (or starts) the bridge
+# (the lark-bridge-on / lark-bridge-off skills are installed separately)
 # Re-running is safe.
 set -euo pipefail
 
@@ -21,13 +21,6 @@ echo "==> build $repo"
 echo "==> global lark-channel-bridge -> $repo"
 npm install -g --ignore-scripts "$repo" >/dev/null
 command -v lark-channel-bridge
-
-echo "==> skills"
-mkdir -p "$claude_dir/skills"
-for s in lark-bridge-on lark-bridge-off; do
-  ln -sfn "$here/skills/$s" "$claude_dir/skills/$s"
-  echo "    $claude_dir/skills/$s"
-done
 
 echo "==> Stop hook in $claude_dir/settings.json"
 settings="$claude_dir/settings.json"
