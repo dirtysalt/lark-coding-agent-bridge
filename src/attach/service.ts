@@ -284,7 +284,7 @@ export class AttachService {
         .send(entry.chatId, {
           markdown: [
             `⏸ **已暂停推送** \`${entry.sessionId}\`（${entry.title}）`,
-            `终端里再执行 \`/lark-bridge-on\` 会重新启用这个群；不再需要的话，${this.retainDays} 天后自动解散，或在绑定的私聊里发 \`/sessions cleanup\` 立即清理。`,
+            `在这个群里发 \`/reattach\`（或回到终端执行 \`/lark-bridge-on\`）会重新启用；不再需要的话，${this.retainDays} 天后自动解散，或在绑定的私聊里发 \`/sessions cleanup\` 立即清理。`,
             '在这里发消息不会再送进终端。',
           ].join('\n'),
         })
@@ -292,6 +292,40 @@ export class AttachService {
     }
     log.info('attach', 'detached', { sessionId: id, mode: 'group', chatId: entry.chatId });
     return detached;
+  }
+
+  /**
+   * Re-enable a paused session from its kept group (group-side `/reattach`):
+   * flip it back to active, restore the name and tell the group.
+   */
+  async reattach(sessionId: string): Promise<AttachEntry> {
+    const id = sessionId.trim();
+    const entry = this.deps.store.get(id);
+    if (!entry) throw new HttpError(404, `session ${id} 没有绑定，回到终端重新 /lark-bridge-on`);
+    if (isActiveEntry(entry)) return entry;
+    if (!entry.chatId) throw new HttpError(410, `session ${id} 已解除绑定，回到终端重新 /lark-bridge-on`);
+    if (!(await this.chatExists(entry.chatId))) {
+      throw new HttpError(410, '原来的群已经解散，回到终端重新 /lark-bridge-on');
+    }
+    const now = Date.now();
+    const revived: AttachEntry = { ...entry, status: 'active', updatedAt: now };
+    delete revived.detachedAt;
+    this.bind(revived);
+    await this.deps.store.put(revived);
+    await this.renameGroup(revived.chatId!, activeGroupName(revived.title));
+    const channel = this.deps.channel();
+    if (channel) {
+      await channel
+        .send(revived.chatId!, {
+          markdown: [
+            `▶️ **已重新启用** \`${revived.sessionId}\`（${revived.title}）`,
+            '直接在这里发消息就会送进终端里开着的 session。',
+          ].join('\n'),
+        })
+        .catch((err) => log.warn('attach', 'reattach-note-failed', { sessionId: id, err: String(err) }));
+    }
+    log.info('attach', 'reattached', { sessionId: id, chatId: revived.chatId });
+    return revived;
   }
 
   /** Disband one session's group immediately and forget it. */

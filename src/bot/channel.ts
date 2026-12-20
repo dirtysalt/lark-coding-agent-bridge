@@ -573,7 +573,7 @@ async function sendInactiveAttachHint(
   const last = inactiveAttachHintAt.get(chatId) ?? 0;
   if (Date.now() - last < 5 * 60_000) return;
   inactiveAttachHintAt.set(chatId, Date.now());
-  const text = `⏸ 这个 session（\`${sessionId}\`）的推送已暂停（/lark-bridge-off）。回到终端重新执行 \`/lark-bridge-on\` 可恢复。`;
+  const text = `⏸ 这个 session（\`${sessionId}\`）的推送已暂停（/lark-bridge-off）。在这里发 \`/reattach\` 即可恢复（或回到终端执行 \`/lark-bridge-on\`）。`;
   try {
     await channel.send(chatId, { text }, { replyTo: replyToMessageId });
   } catch {
@@ -732,6 +732,17 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   if (controls.attach && !attachEntry) {
     const ended = controls.attach.inactiveEntryForChat(msg.chatId);
     if (ended && ended.ownerOpenId === msg.senderId) {
+      if (msg.content.trim().toLowerCase() === '/reattach') {
+        log.info('intake', 'reattach-command', { scope, sessionId: ended.sessionId });
+        await controls.attach
+          .reattach(ended.sessionId)
+          .catch((err) =>
+            channel
+              .send(msg.chatId, { text: err instanceof Error ? err.message : String(err) }, { replyTo: msg.messageId })
+              .catch(() => undefined),
+          );
+        return;
+      }
       log.info('intake', 'skip-inactive-attach-chat', { scope, sessionId: ended.sessionId });
       await sendInactiveAttachHint(channel, msg.chatId, msg.messageId, ended.sessionId).catch((err) =>
         log.warn('intake', 'inactive-attach-hint-failed', { err: String(err) }),

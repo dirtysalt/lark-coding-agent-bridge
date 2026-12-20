@@ -235,6 +235,27 @@ describe('AttachService with dedicated groups', () => {
     expect(service.scopeForMessage({ chatId: 'oc_group_1' })).toBe(`attach:${sid}`);
   });
 
+  it('reattach revives a paused session from its kept group; fails once the group is gone', async () => {
+    const { service, cwd, dir, send, renameChat, liveChats } = await setupGroup();
+    const sid = 'abababab-reattach';
+    await service.attach({ sessionId: sid, cwd, title: 'r' });
+    await service.detach(sid);
+    await expect(stat(join(dir, 'attached', sid))).rejects.toThrow();
+
+    const revived = await service.reattach(sid);
+    expect(revived.status).toBe('active');
+    expect(revived.detachedAt).toBeUndefined();
+    expect(renameChat).toHaveBeenLastCalledWith('oc_group_1', '🔗 r');
+    expect(send).toHaveBeenLastCalledWith('oc_group_1', { markdown: expect.stringContaining('已重新启用') });
+    expect(await readFile(join(dir, 'attached', sid), 'utf8')).toBe('claude\n');
+    expect(service.scopeForMessage({ chatId: 'oc_group_1' })).toBe(`attach:${sid}`);
+    await expect(service.notify({ sessionId: sid, text: 'back online' })).resolves.toMatchObject({ status: 'active' });
+
+    await service.detach(sid);
+    liveChats.delete('oc_group_1'); // group disbanded
+    await expect(service.reattach(sid)).rejects.toThrow(/解散/);
+  });
+
   it('TTL cleanup disbands only inactive groups past retainDays', async () => {
     const { service, cwd, store, disbandChat } = await setupGroup();
     const sidA = 'aaaaaaaa-ttl1';
