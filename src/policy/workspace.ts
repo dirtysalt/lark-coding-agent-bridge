@@ -11,7 +11,6 @@ export type WorkingDirectoryRejectReason =
   | 'user-root'
   | 'system-root'
   | 'temp-root'
-  | 'broad-user-folder'
   | 'volume-root';
 
 export type WorkingDirectoryResolveResult =
@@ -79,10 +78,6 @@ function classifyHighRiskWorkingDirectory(
   }
   if (real === dirname(home)) {
     return reject('user-root', requestedCwd, '不能把用户目录根设为工作目录，请选择更具体的子目录。');
-  }
-
-  if (dirname(real) === home && new Set(['Desktop', 'Downloads']).has(basename(real))) {
-    return reject('broad-user-folder', requestedCwd, '这个目录范围过大，请选择更具体的子目录。');
   }
 
   const temp = resolve(tmpdir());
