@@ -155,6 +155,13 @@ export interface AppPreferences {
    * Range 100-30000; out-of-range values fall back to default.
    */
   agentStopGraceMs?: number;
+  /**
+   * Disable the bridge's own agent in the main chat (the p2p DM with the bot,
+   * plus the legacy attach hub chat). Ordinary messages there are ignored and
+   * never spawn `claude -p`; slash commands and attached terminal-session
+   * relays keep working. Default false.
+   */
+  disableMainChatAgent?: boolean;
 }
 
 /**

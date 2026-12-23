@@ -842,8 +842,47 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
+  // Optional: the main chat is a pure control surface (commands + attach
+  // relays only). Ordinary messages never reach the bridge-run agent, so no
+  // `claude -p` is spawned for them.
+  if (
+    controls.profileConfig.preferences.disableMainChatAgent === true &&
+    isMainChat(emsg, controls.attach?.hubChatId)
+  ) {
+    log.info('intake', 'skip-main-chat-agent', {
+      scope,
+      chatType: emsg.chatType,
+      msgId: emsg.messageId,
+    });
+    await channel
+      .send(
+        emsg.chatId,
+        {
+          markdown:
+            '主会话已关闭 agent 回复（不会调用 `claude -p`）。用 `/sessions` 管理终端 session，或在专属群里对话。',
+        },
+        { replyTo: emsg.messageId },
+      )
+      .catch((err) => log.warn('intake', 'skip-main-chat-agent-hint-failed', { err: String(err) }));
+    return;
+  }
+
   const size = pending.push(scope, emsg);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
+}
+
+/**
+ * True for a message in the "main chat": the bot's p2p DM, plus the legacy
+ * attach hub chat (where pushes from attached terminal sessions land; replies
+ * to those were already routed into the session's attach scope before this
+ * check). With `preferences.disableMainChatAgent`, ordinary messages here
+ * skip the bridge-run agent entirely.
+ */
+export function isMainChat(
+  msg: Pick<NormalizedMessage, 'chatType' | 'chatId'>,
+  hubChatId: string | undefined,
+): boolean {
+  return msg.chatType === 'p2p' || (hubChatId !== undefined && msg.chatId === hubChatId);
 }
 
 async function relayToTerminal(
