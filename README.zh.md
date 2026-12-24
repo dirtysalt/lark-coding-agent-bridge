@@ -167,7 +167,7 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 `/lark-bridge-on` 绑定时会把 bot 创建应用时的 owner（你）拉进群，所以建群需要 bot 有 `im:chat` 权限；建群失败（或没有权限）时，如果发过 `/sessions here`，会退回旧模式：推送到主私聊，**回复**某条推送消息才会送进对应 session。
 
-`/lark-bridge-off`（或群里的 `/detach`）只是**暂停**：停止推送和路由，群保留并改名为 `⏸ 标签`，历史都在；在暂停的群里发 `/attach` 就能直接恢复（回到终端再 `/lark-bridge-on` 效果相同，也会复用原群）；超过保留期（默认 7 天，`/sessions retain <天>` 调整，`0` = 不自动删）后由 bridge 定期**解散**；`/sessions cleanup`（或 `lark-channel-bridge sessions --cleanup`）可以立即清理所有已暂停的群。暂停期间在群里发消息只会收到一句提示。回到终端再 `/lark-bridge-on` 会**复用**原来的群（改名回 `🔗`），群已不在才新建。手动彻底删：`lark-channel-bridge detach --session <id> --delete-group`。
+`/lark-bridge-off`（或群里的 `/detach`）只是**暂停**：停止推送和路由，群保留并改名为 `⏸ 标签`，历史都在；在暂停的群里发 `/attach` 就能直接恢复（回到终端再 `/lark-bridge-on` 效果相同，也会复用原群）；超过保留期（默认 7 天，`/sessions retain <天>` 调整，`0` = 不自动删）后由 bridge 定期**解散**；`/sessions cleanup`（或 `lark-channel-bridge sessions --cleanup`）可以立即清理所有已暂停的群。暂停期间在群里发消息只会收到一句提示。回到终端再 `/lark-bridge-on` 会**复用**原来的群（改名回 `🔗`），群已不在才新建。任务收尾时用 `/lark-bridge-cleanup` 立即解散本 session 的群（等于 `lark-channel-bridge detach --session <id> --delete-group`，不可恢复）。
 
 一次性准备：
 
@@ -177,7 +177,7 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 integrations/claude-code/install.sh
 ```
 
-   它会 build 本仓库并把全局 `lark-channel-bridge` 指向这里，往 `~/.claude/settings.json` 的 `hooks.Stop` 里加 Stop hook（会先备份），最后重启 bridge。`lark-bridge-on` / `lark-bridge-off` 两个 skill 单独安装（脚本不再自动链接；仓库里的 `integrations/claude-code/skills/` 可供参考或手动复制到自己的 skills 目录）。
+   它会 build 本仓库并把全局 `lark-channel-bridge` 指向这里，往 `~/.claude/settings.json` 的 `hooks.Stop` 里加 Stop hook（会先备份），最后重启 bridge。`lark-bridge-on` / `lark-bridge-off` / `lark-bridge-cleanup` 几个 skill 单独安装（脚本不再自动链接；仓库里的 `integrations/claude-code/skills/` 可供参考或手动复制到自己的 skills 目录）。
 2. （可选）如果在和 bot 的私聊里发 `/sessions here`，建群失败时会退回到往这个私聊推送、回复推送的模式；一般不需要。
 
 <details>
@@ -187,6 +187,7 @@ integrations/claude-code/install.sh
 mkdir -p ~/.claude/skills
 cp -R "$PWD/integrations/claude-code/skills/lark-bridge-on"  ~/.claude/skills/lark-bridge-on
 cp -R "$PWD/integrations/claude-code/skills/lark-bridge-off" ~/.claude/skills/lark-bridge-off
+cp -R "$PWD/integrations/claude-code/skills/lark-bridge-cleanup" ~/.claude/skills/lark-bridge-cleanup
 ```
 
 然后在 `~/.claude/settings.json` 的 `hooks.Stop` 里加一个命令（路径换成本仓库的绝对路径）：
@@ -203,7 +204,7 @@ hook 只对 attach 过的 session 生效（其余 session 只多一次文件判�
 
 | 在哪 | 做什么 |
 |---|---|
-| 终端 session 里 | `/lark-bridge-on`：绑定当前 session，建专属群并推送每轮回复；`/lark-bridge-off`：暂停推送（群保留，到期自动解散） |
+| 终端 session 里 | `/lark-bridge-on`：绑定当前 session，建专属群并推送每轮回复；`/lark-bridge-off`：暂停推送（群保留，到期自动解散）；`/lark-bridge-cleanup`：立即解散群 |
 | session 专属群 | 直接发消息 = 给该 session 发消息（免 @）；`/detach`：暂停该 session 的推送（群保留）；`/attach`：重新启用已暂停的 session |
 | 飞书私聊 | `/sessions`：列出这台机器上绑定的 session（活跃/已暂停、群 id）；`/sessions live`：列出本机所有在线的 Claude Code session（读 `~/.claude/sessions`）；`/sessions tell <name\|id 前缀> <内容>`：给某个在线 session 发消息（例如 `/sessions tell 3f2a /lark-bridge-on` 让它自己绑定）；`/sessions cleanup`：立即解散所有已暂停的群；`/sessions retain <天>`：设自动清理天数；旧模式下回复某条推送 = 给该 session 发消息 |
 | 命令行 | `lark-channel-bridge attach / notify / detach / sessions`（skill 和 hook 用的就是它们；`sessions --cleanup`、`sessions --retain <天>`、`detach --delete-group`） |
