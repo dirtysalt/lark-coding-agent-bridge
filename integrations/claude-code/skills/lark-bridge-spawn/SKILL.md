@@ -13,7 +13,8 @@ messages in the group are relayed into it.
 
 ## Run
 
-One Bash call — script lives next to this skill:
+One Bash call — `lark-spawn.sh` is a thin wrapper over `lark-channel-bridge spawn`
+(the logic lives in the bridge; it shares the tmux launcher with auto-revive):
 
 ```bash
 bash ~/.claude/skills/lark-bridge-spawn/scripts/lark-spawn.sh \

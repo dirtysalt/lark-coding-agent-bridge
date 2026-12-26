@@ -26,6 +26,7 @@ import {
 import { runStart } from './commands/start';
 import { runUi } from './commands/ui';
 import { runAttach, runDetach, runNotify, runSessions } from './commands/attach';
+import { runSpawn } from './commands/spawn';
 
 const program = new Command();
 
@@ -172,6 +173,24 @@ program
   .option('--profile <name>', 'profile name (defaults to active profile)')
   .action(async (opts: { session: string; cwd?: string; title?: string; profile?: string }) => {
     await runAttach(opts);
+  });
+
+program
+  .command('spawn')
+  .description('Spawn a background interactive Claude Code session in a git worktree and attach it to Feishu')
+  .option('--repo <path>', 'repository root (default: git root of cwd)')
+  .option('--branch <branch>', 'branch to check out (created from --base if missing)')
+  .option('--base <ref>', 'base ref when creating the branch (default: HEAD)')
+  .option('--worktree <path>', 'worktree path (default: <repo>/.claude/worktrees/<branch with / -> ->)')
+  .option('--name <name>', 'Claude session name (default: branch)')
+  .option('--title <label>', 'Feishu attach group label (default: name)')
+  .option('--prompt <text>', 'initial prompt (default: read handoff.md if present)')
+  .option('--prompt-file <file>', 'read the initial prompt from a file')
+  .option('--permission-mode <mode>', 'claude --permission-mode', 'bypassPermissions')
+  .option('--tmux <name>', 'dedicated tmux session holding the windows', 'claudehub')
+  .option('--no-attach', 'skip lark-channel-bridge attach')
+  .action(async (opts: Parameters<typeof runSpawn>[0]) => {
+    await runSpawn(opts);
   });
 
 program
