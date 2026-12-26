@@ -167,7 +167,8 @@ describe('AttachService with dedicated groups', () => {
       liveChats.delete(chatId);
     });
     const canReceiveGroupMessages = vi.fn(async () => true);
-    const chatAdmin = { renameChat, disbandChat, canReceiveGroupMessages };
+    const hasMember = vi.fn(async () => true);
+    const chatAdmin = { renameChat, disbandChat, canReceiveGroupMessages, hasMember };
     const findLive = vi.fn(async (sessionId: string) =>
       sessionId === 'abcdabcd-name' ? { pid: 1, name: 'ryan/live-name' } : undefined,
     );
@@ -183,8 +184,56 @@ describe('AttachService with dedicated groups', () => {
     cleanups.unshift(async () => {
       await Promise.all([store.flush(), sessions.flush(), workspaces.flush()]);
     });
-    return { dir, cwd, store, send, createChat, renameChat, disbandChat, canReceiveGroupMessages, liveChats, service };
+    return { dir, cwd, store, send, createChat, renameChat, disbandChat, canReceiveGroupMessages, hasMember, liveChats, service };
   }
+
+  it('creates a fresh group when the owner is no longer a member of the old one', async () => {
+    const { service, cwd, createChat, hasMember } = await setupGroup();
+    const sid = 'eeeeeeee-1111-2222-3333-444444444444';
+    const first = await service.attach({ sessionId: sid, cwd, title: 'fix bug' });
+    expect(first.entry.chatId).toBe('oc_group_1');
+
+    hasMember.mockResolvedValueOnce(false);
+    const second = await service.attach({ sessionId: sid, cwd, title: 'fix bug' });
+    expect(second.entry.chatId).toBe('oc_group_2');
+    expect(createChat).toHaveBeenCalledTimes(2);
+  });
+
+  it('pauses the binding instead of recreating the group when the owner left', async () => {
+    const { service, cwd, send, createChat, hasMember } = await setupGroup();
+    const sid = 'eeeeeeee-1111-2222-3333-444444444444';
+    await service.attach({ sessionId: sid, cwd, title: 'fix bug' });
+    hasMember.mockResolvedValue(false);
+    await expect(service.notify({ sessionId: sid, text: 'hello' })).rejects.toThrow('已暂停');
+    expect(createChat).toHaveBeenCalledTimes(1);
+    expect(service.get(sid)?.status).toBe('inactive');
+    expect(send).not.toHaveBeenCalledWith(
+      'oc_group_1',
+      expect.objectContaining({ markdown: expect.stringContaining('hello') }),
+    );
+  });
+
+  it('sweep pauses owner-left bindings and purges ones whose cwd is gone', async () => {
+    const { service, cwd, store, hasMember, createChat } = await setupGroup();
+    const sid = 'eeeeeeee-1111-2222-3333-444444444444';
+    const sidGone = 'ffffffff-1111-2222-3333-444444444444';
+    await service.attach({ sessionId: sid, cwd, title: 'fix bug' });
+    await service.attach({ sessionId: sidGone, cwd, title: 'gone cwd' });
+    const e = service.get(sidGone)!;
+    await store.put({ ...e, cwd: join(cwd, 'deleted-worktree') });
+    hasMember.mockResolvedValue(false);
+    const changed = await service.sweepUnhealthyGroups();
+    expect(changed).toHaveLength(2);
+    expect(changed).toEqual(
+      expect.arrayContaining([
+        { sessionId: sid, action: 'paused', reason: 'owner-left' },
+        { sessionId: sidGone, action: 'purged', reason: 'owner-left' },
+      ]),
+    );
+    expect(createChat).toHaveBeenCalledTimes(2);
+    expect(service.get(sid)?.status).toBe('inactive');
+    expect(service.get(sidGone)).toBeUndefined();
+  });
 
   it('creates a group per session and routes any message in it to the session', async () => {
     const { service, cwd, send, createChat, renameChat } = await setupGroup();
@@ -327,6 +376,10 @@ describe('findLiveClaudeSession', () => {
     await writeFile(join(dir, `${process.pid}.abc.key`), '{}');
     expect(await findLiveClaudeSession('sid-live-1', dir)).toEqual({ pid: process.pid, name: 'ryan/x' });
     expect(await findLiveClaudeSession('other', dir)).toBeUndefined();
+
+    // Background sessions are live sessions too.
+    await rec(process.pid, { kind: 'bg' });
+    expect(await findLiveClaudeSession('sid-live-1', dir)).toEqual({ pid: process.pid, name: 'ryan/x' });
 
     await rec(process.pid, { kind: 'print' });
     expect(await findLiveClaudeSession('sid-live-1', dir)).toBeUndefined();

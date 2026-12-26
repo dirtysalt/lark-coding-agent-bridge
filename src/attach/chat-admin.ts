@@ -1,3 +1,4 @@
+import type { KeystorePaths } from '../config/keystore';
 import type { AppConfig } from '../config/schema';
 import { resolveAppSecret } from '../config/secret-resolver';
 import { log } from '../core/logger';
@@ -16,6 +17,8 @@ export interface ChatAdmin {
    * read the group's message list (code 230027 = scope missing).
    */
   canReceiveGroupMessages(chatId: string): Promise<boolean>;
+  /** Whether `openId` is still a member of the group (e.g. the user did not leave/delete it). */
+  hasMember(chatId: string, openId: string): Promise<boolean>;
 }
 
 interface TokenCache {
@@ -33,7 +36,7 @@ function endpointFor(tenant: string): string {
   return tenant === 'lark' ? ENDPOINTS.lark : ENDPOINTS.feishu;
 }
 
-export function createChatAdmin(getCfg: () => AppConfig): ChatAdmin {
+export function createChatAdmin(getCfg: () => AppConfig, secretPaths?: KeystorePaths): ChatAdmin {
   let cached: TokenCache | undefined;
 
   async function tenantToken(): Promise<{ base: string; token: string }> {
@@ -43,7 +46,7 @@ export function createChatAdmin(getCfg: () => AppConfig): ChatAdmin {
     if (cached && cached.appId === app.id && cached.expiresAt > Date.now()) {
       return { base, token: cached.token };
     }
-    const secret = await resolveAppSecret(cfg);
+    const secret = await resolveAppSecret(cfg, secretPaths);
     const resp = await fetch(`${base}/open-apis/auth/v3/tenant_access_token/internal`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -89,6 +92,29 @@ export function createChatAdmin(getCfg: () => AppConfig): ChatAdmin {
     },
     async disbandChat(chatId) {
       await call('DELETE', `/im/v1/chats/${encodeURIComponent(chatId)}`);
+    },
+    async hasMember(chatId, openId) {
+      let pageToken = '';
+      for (let page = 0; page < 10; page++) {
+        const { base, token } = await tenantToken();
+        const url = new URL(`${base}/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members`);
+        url.searchParams.set('member_id_type', 'open_id');
+        url.searchParams.set('page_size', '100');
+        if (pageToken) url.searchParams.set('page_token', pageToken);
+        const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+        const data = (await resp.json().catch(() => ({}))) as {
+          code?: number;
+          msg?: string;
+          data?: { items?: Array<{ member_id?: string }>; has_more?: boolean; page_token?: string };
+        };
+        if (!resp.ok || data.code !== 0) {
+          throw new Error(`list members failed: code=${data.code ?? '?'} msg=${data.msg ?? resp.status}`);
+        }
+        if ((data.data?.items ?? []).some((m) => m.member_id === openId)) return true;
+        if (!data.data?.has_more || !data.data?.page_token) break;
+        pageToken = data.data.page_token;
+      }
+      return false;
     },
     async canReceiveGroupMessages(chatId) {
       try {

@@ -52,11 +52,11 @@ export function tmuxWindowName(
   return `${base.slice(0, 27)}-${sessionId.slice(0, 4)}`;
 }
 
-/** Name of the live interactive Claude session for `sessionId`, if any. */
-export async function liveSessionName(
+/** Live Claude process (interactive or bg) for `sessionId` (name may be missing), if any. */
+export async function liveSession(
   sessionId: string,
   sessionsDir = join(homedir(), '.claude', 'sessions'),
-): Promise<string | undefined> {
+): Promise<{ pid: number; name?: string } | undefined> {
   let files: string[];
   try {
     files = await readdir(sessionsDir);
@@ -72,14 +72,23 @@ export async function liveSessionName(
         kind?: unknown;
         name?: unknown;
       };
-      if (rec.sessionId !== sessionId || rec.kind !== 'interactive') continue;
+      if (rec.sessionId !== sessionId || (rec.kind !== 'interactive' && rec.kind !== 'bg')) continue;
       if (typeof rec.pid !== 'number' || !isAlive(rec.pid)) continue;
-      if (typeof rec.name === 'string' && rec.name) return rec.name;
+      const name = typeof rec.name === 'string' && rec.name ? rec.name : undefined;
+      return { pid: rec.pid, ...(name ? { name } : {}) };
     } catch {
       continue;
     }
   }
   return undefined;
+}
+
+/** Name of the live interactive Claude session for `sessionId`, if any. */
+export async function liveSessionName(
+  sessionId: string,
+  sessionsDir = join(homedir(), '.claude', 'sessions'),
+): Promise<string | undefined> {
+  return (await liveSession(sessionId, sessionsDir))?.name;
 }
 
 /**

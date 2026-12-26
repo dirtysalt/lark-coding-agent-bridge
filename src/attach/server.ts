@@ -115,6 +115,11 @@ async function handle(
     sendJson(res, 200, result);
     return;
   }
+  if (path === '/reattach') {
+    const entry = await service.reattach(str('sessionId'));
+    sendJson(res, 200, { entry });
+    return;
+  }
   if (path === '/cleanup') {
     sendJson(res, 200, { sessionIds: await service.cleanupInactive() });
     return;

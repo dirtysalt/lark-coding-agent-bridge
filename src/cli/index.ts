@@ -25,7 +25,7 @@ import {
 } from './commands/service';
 import { runStart } from './commands/start';
 import { runUi } from './commands/ui';
-import { runAttach, runDetach, runNotify, runSessions } from './commands/attach';
+import { runAttach, runDetach, runNotify, runSessions, runSessionStart } from './commands/attach';
 import { runSpawn } from './commands/spawn';
 
 const program = new Command();
@@ -49,6 +49,7 @@ program
   .option('--app-secret <secret>', 'App Secret for --app-id; prefer interactive input on shared machines')
   .option('--tenant <tenant>', 'tenant for --app-id (feishu or lark; default feishu)')
   .option('--skip-check-lark-cli', 'skip lark-cli pre-flight check (auto-install + bind)')
+  .allowExcessArguments(false)
   .action(async (opts: {
     config?: string;
     profile?: string;
@@ -207,6 +208,15 @@ program
   });
 
 program
+  .command('session-start')
+  .description('Claude Code SessionStart hook: on resume, re-attach a previously attached session (reactivates a paused binding)')
+  .option('--quiet', 'never fail: log hook errors to stderr and exit 0')
+  .option('--profile <name>', 'profile name (default: the one the session is attached to)')
+  .action(async (opts: { quiet?: boolean; profile?: string }) => {
+    await runSessionStart(opts);
+  });
+
+program
   .command('detach')
   .description('Pause pushing terminal turns of a session (its group is kept; auto-disbanded after retainDays)')
   .requiredOption('--session <id>', 'Claude Code session id (UUID)')
@@ -240,6 +250,7 @@ program
   .option('--app-secret <secret>', 'App Secret for --app-id; prefer interactive input on shared machines')
   .option('--tenant <tenant>', 'tenant for --app-id (feishu or lark; default feishu)')
   .option('--skip-check-lark-cli', 'skip lark-cli pre-flight check (auto-install + bind)')
+  .allowExcessArguments(false)
   .action(async (opts: {
     profile?: string;
     webUi?: boolean;
@@ -257,7 +268,8 @@ program
   .command('stop')
   .description('Stop the OS-managed daemon and disable autostart (service definition stays)')
   .option('--profile <name>', 'profile name (defaults to active profile)')
-  .option('--web-ui', 'target the supervisor service (auto-detected when no per-profile service exists)')
+  .option('--web-ui', 'target the supervisor service instead of a per-profile one')
+  .allowExcessArguments(false)
   .action(async (opts: { profile?: string; webUi?: boolean }) => {
     await runServiceStop({ profile: opts.profile, webUi: opts.webUi });
   });
@@ -267,6 +279,7 @@ program
   .description('Restart the OS-managed daemon')
   .option('--profile <name>', 'profile name (defaults to active profile)')
   .option('--web-ui', 'target the supervisor service instead of a per-profile one')
+  .allowExcessArguments(false)
   .action(async (opts: { profile?: string; webUi?: boolean }) => {
     await runServiceRestart({ profile: opts.profile, webUi: opts.webUi });
   });
@@ -276,6 +289,7 @@ program
   .description('Show OS service status (pid, last exit, log paths)')
   .option('--profile <name>', 'profile name (defaults to active profile)')
   .option('--web-ui', 'target the supervisor service instead of a per-profile one')
+  .allowExcessArguments(false)
   .action(async (opts: { profile?: string; webUi?: boolean }) => {
     await runServiceStatus({ profile: opts.profile, webUi: opts.webUi });
   });
@@ -285,6 +299,7 @@ program
   .description('Remove the OS service registration (bootout + delete plist)')
   .option('--profile <name>', 'profile name (defaults to active profile)')
   .option('--web-ui', 'target the supervisor service instead of a per-profile one')
+  .allowExcessArguments(false)
   .action(async (opts: { profile?: string; webUi?: boolean }) => {
     await runServiceUnregister({ profile: opts.profile, webUi: opts.webUi });
   });
@@ -325,6 +340,26 @@ secrets
   .action(async (opts: { appId: string; profile?: string }) => {
     await runSecretsRemove(opts.appId, { profile: opts.profile });
   });
+
+// Profile-first form: `lark-channel-bridge <profile> [command] [args...]`
+// (e.g. `lark-channel-bridge m3book`, `lark-channel-bridge m3book status`).
+// Rewritten to `<command> --profile <profile>`; a lone profile means `run`.
+const SUBCOMMANDS = new Set([
+  'run', 'migrate', 'profile', 'ui', 'ps', 'kill', 'attach', 'spawn', 'notify',
+  'session-start', 'detach', 'sessions', 'start', 'stop', 'restart', 'status',
+  'unregister', 'secrets', 'help',
+]);
+{
+  const argv = process.argv.slice(2);
+  const first = argv[0];
+  if (first && !first.startsWith('-') && !SUBCOMMANDS.has(first)) {
+    const rest = argv.slice(1);
+    const next = rest[0];
+    const cmd = next && !next.startsWith('-') ? next : 'run';
+    const restArgs = next && !next.startsWith('-') ? rest.slice(1) : rest;
+    process.argv = [process.argv[0]!, process.argv[1]!, cmd, '--profile', first, ...restArgs];
+  }
+}
 
 program.parseAsync(process.argv).catch((err: unknown) => {
   const diagnostic = getAgentPreflightDiagnostic(err);

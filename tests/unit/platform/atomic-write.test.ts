@@ -1,4 +1,4 @@
-import { readdir, readFile, rm } from 'node:fs/promises';
+import { lstat, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdtemp } from 'node:fs/promises';
@@ -53,6 +53,28 @@ describe('atomic write retry', () => {
     ).rejects.toThrow('busy');
 
     expect((await readdir(root)).filter((name) => name.includes('.tmp-'))).toEqual([]);
+  });
+});
+
+describe('atomic write through symlinks', () => {
+  afterEach(async () => {
+    await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+  });
+
+  it('writes to the symlink target and keeps the symlink in place', async () => {
+    const root = await tmpRoot();
+    const realDir = join(root, 'private');
+    await import('node:fs/promises').then((fs) => fs.mkdir(realDir));
+    const real = join(realDir, 'config.json');
+    const link = join(root, 'config.json');
+    await writeFile(real, 'old\n');
+    await symlink(real, link);
+
+    await writeFileAtomic(link, 'new\n', { mode: 0o644 });
+
+    expect((await lstat(link)).isSymbolicLink()).toBe(true);
+    await expect(readFile(real, 'utf8')).resolves.toBe('new\n');
+    await expect(readFile(link, 'utf8')).resolves.toBe('new\n');
   });
 });
 

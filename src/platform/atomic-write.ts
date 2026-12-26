@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { chmod, mkdir, open, rm } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { chmod, lstat, mkdir, open, readlink, rm } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import gracefulFs from 'graceful-fs';
 
@@ -20,11 +20,33 @@ export interface AtomicWriteOptions {
 const DEFAULT_RENAME_ATTEMPTS = 5;
 const DEFAULT_RETRY_DELAY_MS = 25;
 
+/**
+ * Follow symlinks so an atomic write (temp file + rename) lands in the link's
+ * target instead of replacing the symlink itself (e.g. dotfile-style links of
+ * config.json / active-profile into a synced repo).
+ */
+async function resolveWriteTarget(path: string): Promise<string> {
+  let current = path;
+  for (let i = 0; i < 16; i++) {
+    let st;
+    try {
+      st = await lstat(current);
+    } catch {
+      return current;
+    }
+    if (!st.isSymbolicLink()) return current;
+    const link = await readlink(current);
+    current = isAbsolute(link) ? link : resolve(dirname(current), link);
+  }
+  return current;
+}
+
 export async function writeFileAtomic(
   path: string,
   data: string | Buffer,
   opts: AtomicWriteOptions = {},
 ): Promise<void> {
+  path = await resolveWriteTarget(path);
   await mkdir(dirname(path), { recursive: true });
   const tmp = join(
     dirname(path),

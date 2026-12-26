@@ -8,6 +8,7 @@ import {
   DEFAULT_PERMISSION_MODE,
   DEFAULT_TMUX_SESSION,
   launchClaudeInTmux,
+  liveSession,
   readClaudeCommand,
 } from './tmux-claude';
 
@@ -140,6 +141,17 @@ export async function reviveClaudeSession(input: ReviveSessionOptions): Promise<
   const transcript = await findSessionTranscript(input.sessionId, claudeConfigDir);
   if (!transcript) {
     return { ok: false, detail: `找不到 session transcript (${input.sessionId})` };
+  }
+  // Never spawn a second process on a transcript that already has a live
+  // interactive claude (e.g. resumed in ClaudeHub): only relay to it.
+  const existing = await liveSession(input.sessionId, sessionsDir);
+  if (existing) {
+    return existing.name
+      ? { ok: true, name: existing.name }
+      : {
+          ok: false,
+          detail: `session 已有活着的进程 (pid ${existing.pid})，但没有注册 name，未重复 resume`,
+        };
   }
   // Resume on the model the session last used (the user mixes Claude and
   // DeepSeek sessions); the transcript's last main-loop assistant message

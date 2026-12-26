@@ -161,7 +161,7 @@ class ManagedProfile {
         sessions: this.sessions,
         workspaces: this.workspaces,
         channel: () => this.bridge?.channel,
-        chatAdmin: createChatAdmin(() => this.cfg),
+        chatAdmin: createChatAdmin(() => this.cfg, this.appPaths),
       });
       this.controls.attach = this.attach;
       this.attachApi = await startAttachApi(
@@ -173,6 +173,11 @@ class ManagedProfile {
         void this.attach?.cleanupExpired().then((ids) => {
           if (ids.length > 0) log.info('attach', 'ttl-cleanup', { profile: this.profile, removed: ids });
         }).catch((err) => log.warn('attach', 'ttl-cleanup-failed', { err: String(err) }));
+        // Clean up bindings whose group is gone (disbanded, or the owner left
+        // it): purge when the cwd is gone too, otherwise pause the binding.
+        void this.attach?.sweepUnhealthyGroups().then((changed) => {
+          if (changed.length > 0) log.info('attach', 'group-sweep', { profile: this.profile, changed });
+        }).catch((err) => log.warn('attach', 'group-sweep-failed', { err: String(err) }));
       };
       cleanup();
       this.attachCleanupTimer = setInterval(cleanup, 60 * 60 * 1000);

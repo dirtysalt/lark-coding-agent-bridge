@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { resolveAppPaths } from '../../config/app-paths';
 import { readActiveProfile } from '../../config/profile-store';
@@ -148,10 +148,19 @@ export async function runSessions(opts: SessionsCliOptions): Promise<void> {
   }
 }
 
-function parseHookPayload(raw: string): { last_assistant_message?: string; transcript_path?: string } {
+function parseHookPayload(raw: string): {
+  session_id?: string;
+  source?: string;
+  cwd?: string;
+  last_assistant_message?: string;
+  transcript_path?: string;
+} {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     return {
+      ...(typeof parsed.session_id === 'string' ? { session_id: parsed.session_id } : {}),
+      ...(typeof parsed.source === 'string' ? { source: parsed.source } : {}),
+      ...(typeof parsed.cwd === 'string' ? { cwd: parsed.cwd } : {}),
       ...(typeof parsed.last_assistant_message === 'string'
         ? { last_assistant_message: parsed.last_assistant_message }
         : {}),
@@ -193,4 +202,88 @@ async function call(
   const payload = (await res.json().catch(() => ({}))) as { error?: string };
   if (!res.ok) throw new Error(payload.error ?? `HTTP ${res.status}`);
   return payload;
+}
+
+export interface SessionStartCliOptions extends ProfileOpt {
+  /** Never fail (hook mode). */
+  quiet?: boolean;
+}
+
+/**
+ * Claude Code SessionStart hook: when an existing session is resumed, make sure
+ * its Feishu connection comes back. Only sessions attached before are touched
+ * (an entry exists in some profile's attached.json); a paused binding is
+ * re-activated and its group restored. Never creates a group for a
+ * never-attached session.
+ */
+export async function runSessionStart(opts: SessionStartCliOptions = {}): Promise<void> {
+  if (process.env.LARK_CHANNEL === '1') return;
+  const raw = await readStdin();
+  try {
+    const msg = await handleSessionStartPayload(raw, opts);
+    if (msg) console.log(msg);
+  } catch (err) {
+    if (opts.quiet) {
+      console.error(`lark-channel-bridge session-start: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+    throw err;
+  }
+}
+
+/** Core of the SessionStart hook (separated from stdin for tests). */
+export async function handleSessionStartPayload(
+  raw: string,
+  opts: SessionStartCliOptions = {},
+): Promise<string | undefined> {
+  const payload = parseHookPayload(raw);
+  if (payload.source !== 'resume') return undefined;
+  const sessionId = payload.session_id;
+  if (!sessionId) return undefined;
+  const rootDir = resolveAppPaths({ rootDir: process.env.LARK_CHANNEL_HOME }).rootDir;
+  const profile = opts.profile ?? (await findAttachedProfile(rootDir, sessionId));
+  if (!profile) return undefined;
+  const res = (await call({ profile }, 'GET', '/sessions')) as {
+    sessions: Array<{ sessionId: string; status?: 'active' | 'inactive'; cwd?: string; title?: string }>;
+  };
+  const entry = res.sessions.find((s) => s.sessionId === sessionId);
+  if (!entry || entry.status !== 'inactive') return undefined;
+  try {
+    await call({ profile }, 'POST', '/reattach', { sessionId });
+    return `✓ session ${sessionId} resume：已重新启用飞书推送`;
+  } catch {
+    // Old group is gone / owner left it: re-attach creates a fresh group.
+    if (!entry.cwd) throw new Error(`session ${sessionId} 原群不可用且缺少 cwd，无法重新建群`);
+    await call({ profile }, 'POST', '/attach', {
+      sessionId,
+      cwd: entry.cwd,
+      ...(entry.title ? { title: entry.title } : {}),
+    });
+    return `✓ session ${sessionId} resume：原群不可用，已重新建群并连接`;
+  }
+}
+
+/** Profile owning a session: from the attached marker, else any profile's attached.json (paused entries have no marker). */
+async function findAttachedProfile(rootDir: string, sessionId: string): Promise<string | undefined> {
+  const marker = await readFile(join(rootDir, 'attached', sessionId), 'utf8').catch(() => '');
+  if (marker.trim()) return marker.trim();
+  let profiles: string[];
+  try {
+    profiles = await readdir(join(rootDir, 'profiles'));
+  } catch {
+    return undefined;
+  }
+  for (const p of profiles) {
+    try {
+      const raw = JSON.parse(
+        await readFile(join(rootDir, 'profiles', p, 'attached.json'), 'utf8'),
+      ) as { sessions?: Record<string, unknown> };
+      if (raw.sessions && Object.prototype.hasOwnProperty.call(raw.sessions, sessionId)) {
+        return p;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
 }

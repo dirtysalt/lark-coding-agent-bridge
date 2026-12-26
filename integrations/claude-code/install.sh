@@ -43,6 +43,24 @@ else:
     print("    added")
 PY
 
+echo "==> SessionStart (resume) hook in $claude_dir/settings.json"
+python3 - "$settings" "$here/hooks/lark-session-start-hook.sh" <<'PY'
+import json, sys
+path, hook = sys.argv[1], sys.argv[2]
+with open(path) as f:
+    cfg = json.load(f)
+start = cfg.setdefault("hooks", {}).setdefault("SessionStart", [])
+present = any(h.get("command") == hook for group in start for h in group.get("hooks", []))
+if present:
+    print("    already present")
+else:
+    start.append({"matcher": "resume", "hooks": [{"type": "command", "command": hook}]})
+    with open(path, "w") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    print("    added")
+PY
+
 echo "==> restart bridge"
 lark-channel-bridge restart 2>/dev/null || lark-channel-bridge start
 

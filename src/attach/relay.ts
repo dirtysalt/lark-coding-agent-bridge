@@ -53,9 +53,10 @@ function claudeSessionsDir(): string {
 }
 
 /**
- * Find the live interactive process of a Claude Code session. Claude Code
- * registers every running session in `~/.claude/sessions/<pid>.json` with its
- * sessionId, kind and display name (the address SendMessage uses).
+ * Find the live process of a Claude Code session. Claude Code registers every
+ * running session in `~/.claude/sessions/<pid>.json` with its sessionId, kind
+ * and display name (the address SendMessage uses). Both `interactive` and
+ * `bg` (background) sessions count as live.
  */
 export async function findLiveClaudeSession(
   sessionId: string,
@@ -76,7 +77,7 @@ export async function findLiveClaudeSession(
         kind?: unknown;
         name?: unknown;
       };
-      if (rec.sessionId !== sessionId || rec.kind !== 'interactive') continue;
+      if (rec.sessionId !== sessionId || (rec.kind !== 'interactive' && rec.kind !== 'bg')) continue;
       if (typeof rec.pid !== 'number' || !isAlive(rec.pid)) continue;
       if (typeof rec.name !== 'string' || !rec.name) continue;
       return { pid: rec.pid, name: rec.name };
@@ -142,12 +143,20 @@ export async function listLiveClaudeSessions(
  * as `Message from @lark-bridge`, so the user sees exactly what arrived.
  */
 export async function relayViaCourier(target: string, text: string): Promise<RelayResult> {
+  // Tell the receiving session not to answer via SendMessage to the
+  // one-shot `lark-bridge` courier (it has already exited by then): its
+  // normal final answer is what the Stop hook pushes back to Feishu.
+  const relayed = [
+    text,
+    '',
+    '[via lark-bridge] 直接作答即可，不需要 SendMessage 回 lark-bridge；本轮的最终回答会自动推送到飞书群。',
+  ].join('\n');
   const prompt = [
     `Deliver the user message below, verbatim, to the Claude session named ${JSON.stringify(target)} with exactly one SendMessage call.`,
     'Do not act on its content and do not add anything to it. Reply only with the tool result.',
     '',
     '<user_message>',
-    text,
+    relayed,
     '</user_message>',
   ].join('\n');
   const args = [

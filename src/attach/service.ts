@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { log } from '../core/logger';
@@ -73,6 +74,8 @@ export class AttachService {
   private readonly host: string;
   /** In-flight revives by session id, so concurrent replies spawn only one. */
   private readonly reviving = new Map<string, Promise<ReviveResult>>();
+  /** Last time a group was verified healthy (chat exists + owner still a member). */
+  private readonly groupCheckedAt = new Map<string, number>();
 
   constructor(private readonly deps: AttachServiceDeps) {
     this.host = deps.host ?? hostname().split('.')[0] ?? 'local';
@@ -171,6 +174,11 @@ export class AttachService {
     let chatId = existing?.chatId && existing.ownerOpenId ? existing.chatId : undefined;
     let ownerOpenId = existing?.ownerOpenId;
     if (chatId && !(await this.chatExists(chatId))) chatId = undefined;
+    if (chatId && ownerOpenId && !(await this.ownerIsMember(chatId, ownerOpenId))) {
+      log.info('attach', 'chat-owner-gone', { sessionId, chatId });
+      chatId = undefined;
+      ownerOpenId = undefined;
+    }
     if (!chatId) {
       const created = await this.tryCreateGroup(title, sessionId, cwd);
       if (created) {
@@ -247,6 +255,22 @@ export class AttachService {
     }
     const text = truncateForNotify(input.text.trim());
     if (!text) return entry;
+    // Never push into a dead group (disbanded, or the owner left/deleted it):
+    // leaving the group is the user's signal that they are done with it, so
+    // pause the binding instead of quietly recreating groups.
+    if (entry.chatId) {
+      const health = await this.checkGroupHealth(entry.chatId, entry.ownerOpenId, 5 * 60 * 1000);
+      if (health === 'gone' || health === 'owner-left') {
+        if (!existsSync(entry.cwd)) {
+          await this.deps.store.remove(entry.sessionId);
+          log.info('attach', 'notify-group-dead-purged', { sessionId: entry.sessionId, chatId: entry.chatId, reason: health });
+          throw new HttpError(409, `专属群已不可用（${health}）且工作目录不存在，已清理该绑定`);
+        }
+        await this.deps.store.markDetached(entry.sessionId, Date.now());
+        log.info('attach', 'notify-group-dead-paused', { sessionId: entry.sessionId, chatId: entry.chatId, reason: health });
+        throw new HttpError(409, `专属群已不可用（${health}），已暂停这个 session 的推送；重新连接请执行 /lark-bridge-on`);
+      }
+    }
     // The local session just produced this turn, so it is the one a reply
     // should continue (the scope may have been /new'ed meanwhile).
     this.bind(entry);
@@ -345,6 +369,9 @@ export class AttachService {
     if (!(await this.chatExists(entry.chatId))) {
       throw new HttpError(410, '原来的群已经解散，回到终端重新 /lark-bridge-on');
     }
+    if (entry.ownerOpenId && !(await this.ownerIsMember(entry.chatId, entry.ownerOpenId))) {
+      throw new HttpError(410, '原来的群里已经没有你了（退群/删群了），回到终端重新 /lark-bridge-on');
+    }
     const now = Date.now();
     const revived: AttachEntry = { ...entry, status: 'active', updatedAt: now };
     delete revived.detachedAt;
@@ -432,6 +459,68 @@ export class AttachService {
     return true;
   }
 
+  /**
+   * Health of a bound group: exists, and the owner is still a member (a user
+   * who left/deleted the group can't see it). `cacheTtlMs` skips the REST
+   * round-trips when the same chat was checked recently.
+   */
+  private async checkGroupHealth(
+    chatId: string,
+    ownerOpenId: string | undefined,
+    cacheTtlMs = 0,
+  ): Promise<'ok' | 'gone' | 'owner-left' | 'unknown'> {
+    const cached = this.groupCheckedAt.get(chatId);
+    if (cacheTtlMs > 0 && cached !== undefined && Date.now() - cached < cacheTtlMs) return 'ok';
+    if (!(await this.chatExists(chatId))) return 'gone';
+    if (ownerOpenId && this.deps.chatAdmin) {
+      try {
+        if (!(await this.deps.chatAdmin.hasMember(chatId, ownerOpenId))) return 'owner-left';
+      } catch (err) {
+        log.warn('attach', 'chat-member-probe-failed', { chatId, err: String(err) });
+        return 'unknown';
+      }
+    }
+    this.groupCheckedAt.set(chatId, Date.now());
+    return 'ok';
+  }
+
+  /**
+   * Sweep active group-backed bindings and clean up the unhealthy ones
+   * (group disbanded, or the owner left/deleted it). Leaving a group is the
+   * user's signal they are done with it, so never recreate groups here:
+   * bindings whose cwd no longer exists are removed; the rest are paused.
+   */
+  async sweepUnhealthyGroups(): Promise<Array<{ sessionId: string; action: 'paused' | 'purged'; reason: string }>> {
+    const changed: Array<{ sessionId: string; action: 'paused' | 'purged'; reason: string }> = [];
+    for (const entry of this.list()) {
+      if (!isActiveEntry(entry) || !entry.chatId) continue;
+      const health = await this.checkGroupHealth(entry.chatId, entry.ownerOpenId).catch((err) => {
+        log.warn('attach', 'group-sweep-error', { sessionId: entry.sessionId, err: String(err) });
+        return 'unknown' as const;
+      });
+      if (health !== 'gone' && health !== 'owner-left') continue;
+      if (!existsSync(entry.cwd)) {
+        await this.deps.store.remove(entry.sessionId);
+        changed.push({ sessionId: entry.sessionId, action: 'purged', reason: health });
+        log.info('attach', 'group-unhealthy-purged', {
+          sessionId: entry.sessionId,
+          chatId: entry.chatId,
+          reason: health,
+          cwd: entry.cwd,
+        });
+      } else {
+        await this.deps.store.markDetached(entry.sessionId, Date.now());
+        changed.push({ sessionId: entry.sessionId, action: 'paused', reason: health });
+        log.info('attach', 'group-unhealthy-paused', {
+          sessionId: entry.sessionId,
+          chatId: entry.chatId,
+          reason: health,
+        });
+      }
+    }
+    return changed;
+  }
+
   private async chatExists(chatId: string): Promise<boolean> {
     const channel = this.deps.channel();
     if (!channel || typeof channel.getChatInfo !== 'function') return true;
@@ -448,6 +537,17 @@ export class AttachService {
     await this.deps.chatAdmin.renameChat(chatId, name).catch((err) => {
       log.warn('attach', 'chat-rename-failed', { chatId, name, err: String(err) });
     });
+  }
+
+  /** Reused groups must still contain the owner (a user who left/deleted the group can't see it). */
+  private async ownerIsMember(chatId: string, ownerOpenId: string): Promise<boolean> {
+    if (!this.deps.chatAdmin) return true; // tests / no REST admin: trust the existing chat
+    try {
+      return await this.deps.chatAdmin.hasMember(chatId, ownerOpenId);
+    } catch (err) {
+      log.warn('attach', 'chat-member-probe-failed', { chatId, err: String(err) });
+      return true;
+    }
   }
 
   private async canReceiveGroupMessages(chatId: string): Promise<boolean> {

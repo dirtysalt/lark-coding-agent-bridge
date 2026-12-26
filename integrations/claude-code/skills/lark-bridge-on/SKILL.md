@@ -5,10 +5,17 @@ description: Attach this Claude Code session to Feishu via lark-channel-bridge �
 
 # Attach this session to Feishu
 
-Run exactly this command (one Bash call). Omit `--title` so the bridge uses the name Claude Code registered for this session (the same name SendMessage uses); only add `--title "<short label>"` if the user explicitly gave a label:
+Run this as one Bash call. It reads the session's own name — the last `custom-title` recorded in this session's Claude Code transcript, i.e. the name the session had before (e.g. set by `/rename` or carried over from a resumed session) — and passes it as `--title` so the Feishu group keeps that name instead of the bridge's derived default (like `celerdata-b0`). If the user explicitly gave a label, use `--title "<short label>"` instead of the derived `$TITLE`:
 
 ```bash
-lark-channel-bridge attach --session "${CLAUDE_SESSION_ID}" --cwd "$(pwd)"
+TRANSCRIPT=$(find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" -name "${CLAUDE_SESSION_ID}.jsonl" -type f 2>/dev/null | head -1)
+TITLE=""
+[ -n "$TRANSCRIPT" ] && TITLE=$(jq -r 'select(.type=="custom-title") | .customTitle' "$TRANSCRIPT" 2>/dev/null | tail -1)
+if [ -n "$TITLE" ]; then
+  lark-channel-bridge attach --session "${CLAUDE_SESSION_ID}" --cwd "$(pwd)" --title "$TITLE"
+else
+  lark-channel-bridge attach --session "${CLAUDE_SESSION_ID}" --cwd "$(pwd)"
+fi
 ```
 
 Then tell the user, in one or two sentences:
