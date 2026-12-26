@@ -8,6 +8,7 @@ import { HttpError } from '../ui/http';
 import type { ChatAdmin } from './chat-admin';
 import { attachScope, isActiveEntry, type AttachEntry, type AttachStore } from './store';
 import { findLiveClaudeSession, relayViaCourier, type RelayResult } from './relay';
+import { reviveClaudeSession, type ReviveInput, type ReviveResult } from './revive';
 import { truncateForNotify } from './transcript';
 
 const SESSION_ID_RE = /^[0-9a-zA-Z][0-9a-zA-Z_-]{7,127}$/;
@@ -39,6 +40,11 @@ export interface AttachServiceDeps {
   /** Injectable for tests; defaults to the real lookup / courier. */
   findLive?: typeof findLiveClaudeSession;
   relay?: typeof relayViaCourier;
+  /**
+   * Launch a background `claude --resume` for a session whose terminal has
+   * exited. Injectable for tests; defaults to {@link reviveClaudeSession}.
+   */
+  revive?: (input: ReviveInput) => Promise<ReviveResult>;
   /** Raw chat rename / disband calls; omitted in tests = no-op. */
   chatAdmin?: ChatAdmin;
   sessions: SessionStore;
@@ -65,6 +71,8 @@ export interface AttachServiceDeps {
  */
 export class AttachService {
   private readonly host: string;
+  /** In-flight revives by session id, so concurrent replies spawn only one. */
+  private readonly reviving = new Map<string, Promise<ReviveResult>>();
 
   constructor(private readonly deps: AttachServiceDeps) {
     this.host = deps.host ?? hostname().split('.')[0] ?? 'local';
@@ -248,16 +256,46 @@ export class AttachService {
   }
 
   /**
-   * Hand a reply to the terminal session itself: only while its interactive
-   * process is running. A session whose terminal has exited is not resumed
-   * in the background — the caller tells the user instead.
+   * Hand a reply to the terminal session itself. When its interactive process
+   * is gone, try to revive it in the background (`claude --resume` in a tmux
+   * window) and relay once it registers; if that fails, report `gone`.
    */
   async deliver(sessionId: string, text: string): Promise<RelayResult> {
-    const live = await (this.deps.findLive ?? findLiveClaudeSession)(sessionId);
-    if (!live) return { status: 'gone' };
+    let live = await (this.deps.findLive ?? findLiveClaudeSession)(sessionId);
+    let revived = false;
+    if (!live) {
+      const entry = this.deps.store.get(sessionId);
+      if (!entry || !isActiveEntry(entry)) return { status: 'gone' };
+      const revive = await this.reviveOnce(sessionId, {
+        sessionId,
+        cwd: entry.cwd,
+        name: entry.title,
+      });
+      if (!revive.ok) {
+        log.info('attach', 'revive-failed', { sessionId, detail: revive.detail });
+        return { status: 'gone', detail: revive.detail };
+      }
+      log.info('attach', 'revived', { sessionId, name: revive.name });
+      live = { pid: 0, name: revive.name };
+      revived = true;
+    }
     const result = await (this.deps.relay ?? relayViaCourier)(live.name, text);
-    if (result.status === 'delivered') this.deps.store.touch(sessionId, `↩ ${text.slice(0, 110)}`);
+    if (result.status === 'delivered') {
+      this.deps.store.touch(sessionId, `↩ ${text.slice(0, 110)}`);
+      if (revived) return { ...result, revived: true };
+    }
     return result;
+  }
+
+  private reviveOnce(sessionId: string, input: ReviveInput): Promise<ReviveResult> {
+    const running = this.reviving.get(sessionId);
+    if (running) return running;
+    const revive = this.deps.revive ?? reviveClaudeSession;
+    const task = revive(input).finally(() => {
+      this.reviving.delete(sessionId);
+    });
+    this.reviving.set(sessionId, task);
+    return task;
   }
 
   /**

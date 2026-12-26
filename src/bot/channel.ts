@@ -916,6 +916,15 @@ async function relayToTerminal(
         err: err instanceof Error ? err.message : String(err),
       });
     }
+    if (result.revived) {
+      await channel
+        .send(
+          msg.chatId,
+          { markdown: `♻️ session \`${sessionId}\` 的终端已退出，已在后台自动 resume 并转发这条消息。` },
+          opts,
+        )
+        .catch((err) => log.warn('attach', 'relay-ack-failed', { err: String(err) }));
+    }
     if (msg.resources.length > 0) {
       await channel
         .send(msg.chatId, { markdown: '📎 附件没有转发，只把文字送进了终端。' }, opts)
@@ -930,7 +939,7 @@ async function relayToTerminal(
   }
   const markdown =
     result.status === 'gone'
-      ? `⚠️ session \`${sessionId}\` 的终端已经退出，这条回复没有执行。回到电脑后用 \`claude --resume ${sessionId}\` 打开再说。`
+      ? `⚠️ session \`${sessionId}\` 的终端已经退出，自动 resume 没成功（${(result.detail ?? '找不到活着的进程').slice(0, 200)}），这条回复没有执行。回到电脑后用 \`claude --resume ${sessionId}\` 打开再说。`
       : `❌ 没送进终端 session \`${result.target}\`：${result.detail.slice(0, 300)}`;
   await channel
     .send(msg.chatId, { markdown }, opts)

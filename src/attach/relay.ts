@@ -14,8 +14,8 @@ export interface LiveClaudeSession {
 }
 
 export type RelayResult =
-  | { status: 'delivered'; target: string; detail: string }
-  | { status: 'gone' }
+  | { status: 'delivered'; target: string; detail: string; revived?: boolean }
+  | { status: 'gone'; detail?: string }
   | { status: 'failed'; target: string; detail: string };
 
 const RELAY_TIMEOUT_MS = 120_000;

@@ -387,6 +387,92 @@ describe('AttachService.deliver', () => {
     expect(await service.deliver('sid-1', 'again')).toEqual({ status: 'gone' });
     expect(relay).toHaveBeenCalledTimes(1);
   });
+
+  it('revives a gone session in the background, then relays to the resumed name', async () => {
+    const dir = await tempDir();
+    const store = new AttachStore(join(dir, 'attached.json'), join(dir, 'attached'), 'claude');
+    const sessions = new SessionStore(join(dir, 'sessions.json'));
+    const workspaces = new WorkspaceStore(join(dir, 'workspaces.json'));
+    cleanups.unshift(async () => {
+      await Promise.all([store.flush(), sessions.flush(), workspaces.flush()]);
+    });
+    const sid = 'sid-revive-1';
+    await store.put({
+      sessionId: sid,
+      cwd: dir,
+      title: 'ryan/revive',
+      scope: `attach:${sid}`,
+      host: 'mac',
+      createdAt: 1,
+      updatedAt: 1,
+      status: 'active',
+      chatId: 'oc_group_1',
+      ownerOpenId: 'ou_owner',
+    });
+    const relay = vi.fn(async (target: string) => ({ status: 'delivered' as const, target, detail: 'Delivered' }));
+    const revive = vi.fn(async () => ({ ok: true as const, name: 'ryan/revive' }));
+    const service = new AttachService({
+      store,
+      sessions,
+      workspaces,
+      channel: () => undefined,
+      findLive: async () => undefined,
+      relay,
+      revive,
+    });
+    expect(await service.deliver(sid, 'hello')).toMatchObject({
+      status: 'delivered',
+      target: 'ryan/revive',
+      revived: true,
+    });
+    expect(revive).toHaveBeenCalledWith({ sessionId: sid, cwd: dir, name: 'ryan/revive' });
+    expect(relay).toHaveBeenCalledWith('ryan/revive', 'hello');
+  });
+
+  it('reports gone with the revive failure detail when the session cannot be resumed', async () => {
+    const dir = await tempDir();
+    const store = new AttachStore(join(dir, 'attached.json'), join(dir, 'attached'), 'claude');
+    const sessions = new SessionStore(join(dir, 'sessions.json'));
+    const workspaces = new WorkspaceStore(join(dir, 'workspaces.json'));
+    cleanups.unshift(async () => {
+      await Promise.all([store.flush(), sessions.flush(), workspaces.flush()]);
+    });
+    const sid = 'sid-revive-2';
+    await store.put({
+      sessionId: sid,
+      cwd: dir,
+      title: 'ryan/revive2',
+      scope: `attach:${sid}`,
+      host: 'mac',
+      createdAt: 1,
+      updatedAt: 1,
+      status: 'active',
+      chatId: 'oc_group_1',
+      ownerOpenId: 'ou_owner',
+    });
+    const relay = vi.fn();
+    let resolves = 0;
+    const revive = vi.fn(async () => {
+      resolves += 1;
+      await new Promise((r) => setTimeout(r, 10));
+      return { ok: false as const, detail: '找不到 session transcript' };
+    });
+    const service = new AttachService({
+      store,
+      sessions,
+      workspaces,
+      channel: () => undefined,
+      findLive: async () => undefined,
+      relay,
+      revive,
+    });
+    // Concurrent replies share one in-flight revive.
+    const [a, b] = await Promise.all([service.deliver(sid, 'one'), service.deliver(sid, 'two')]);
+    expect(a).toEqual({ status: 'gone', detail: '找不到 session transcript' });
+    expect(b).toEqual({ status: 'gone', detail: '找不到 session transcript' });
+    expect(resolves).toBe(1);
+    expect(relay).not.toHaveBeenCalled();
+  });
 });
 
 describe('parseSendMessageResult', () => {
