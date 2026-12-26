@@ -65,3 +65,77 @@ function textBlocks(content: unknown): string {
     .join('\n')
     .trim();
 }
+
+export interface TranscriptSnapshot {
+  /** Assistant text produced after the last human prompt (current/last turn). */
+  turnText: string;
+  /** Most recent tool call recorded (name + short input summary). */
+  lastTool?: { name: string; summary: string };
+  /** Timestamp of the last recorded entry, if present. */
+  lastTimestamp?: string;
+}
+
+/** Short human-readable summary of a tool_use input (command / path / pattern …). */
+export function summarizeToolInput(name: string, input: unknown): string {
+  if (input && typeof input === 'object') {
+    const o = input as Record<string, unknown>;
+    const pick = (k: string) => (typeof o[k] === 'string' ? (o[k] as string) : undefined);
+    const raw =
+      pick('command') ?? pick('file_path') ?? pick('path') ?? pick('pattern') ??
+      pick('description') ?? pick('prompt') ?? pick('url');
+    if (raw) return raw.replace(/\s+/g, ' ').trim().slice(0, 140);
+    try {
+      return JSON.stringify(o).slice(0, 140);
+    } catch {
+      /* fall through */
+    }
+  }
+  return typeof input === 'string' ? input.replace(/\s+/g, ' ').trim().slice(0, 140) : '';
+}
+
+/**
+ * Extract what a session last produced / is currently doing from its
+ * transcript: assistant text of the current or last turn, and the most recent
+ * tool call (useful while a turn is still running a long tool).
+ */
+export function transcriptSnapshot(jsonl: string): TranscriptSnapshot {
+  const lines = jsonl.split('\n');
+  let lastTool: { name: string; summary: string } | undefined;
+  let lastTimestamp: string | undefined;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i]?.trim();
+    if (!raw) continue;
+    let entry: {
+      type?: string;
+      isSidechain?: unknown;
+      timestamp?: unknown;
+      message?: { content?: unknown };
+    };
+    try {
+      entry = JSON.parse(raw) as typeof entry;
+    } catch {
+      continue;
+    }
+    if (!lastTimestamp && typeof entry.timestamp === 'string' && entry.timestamp) {
+      lastTimestamp = entry.timestamp;
+    }
+    if (!lastTool && entry.type === 'assistant' && entry.isSidechain !== true) {
+      const content = entry.message?.content;
+      if (Array.isArray(content)) {
+        for (let j = content.length - 1; j >= 0; j--) {
+          const block = content[j] as { type?: string; name?: unknown; input?: unknown } | null;
+          if (block?.type === 'tool_use' && typeof block.name === 'string') {
+            lastTool = { name: block.name, summary: summarizeToolInput(block.name, block.input) };
+            break;
+          }
+        }
+      }
+    }
+    if (lastTimestamp && lastTool) break;
+  }
+  return {
+    turnText: lastTurnText(jsonl),
+    ...(lastTool ? { lastTool } : {}),
+    ...(lastTimestamp ? { lastTimestamp } : {}),
+  };
+}

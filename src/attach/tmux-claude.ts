@@ -52,11 +52,22 @@ export function tmuxWindowName(
   return `${base.slice(0, 27)}-${sessionId.slice(0, 4)}`;
 }
 
+export interface LiveSessionState {
+  pid: number;
+  name?: string;
+  kind?: string;
+  /** Claude Code's session status: `busy` while a turn runs, `idle` otherwise. */
+  status?: string;
+  updatedAt?: number;
+  statusUpdatedAt?: number;
+  promptedAt?: number;
+}
+
 /** Live Claude process (interactive or bg) for `sessionId` (name may be missing), if any. */
 export async function liveSession(
   sessionId: string,
   sessionsDir = join(homedir(), '.claude', 'sessions'),
-): Promise<{ pid: number; name?: string } | undefined> {
+): Promise<LiveSessionState | undefined> {
   let files: string[];
   try {
     files = await readdir(sessionsDir);
@@ -71,11 +82,25 @@ export async function liveSession(
         sessionId?: unknown;
         kind?: unknown;
         name?: unknown;
+        status?: unknown;
+        updatedAt?: unknown;
+        statusUpdatedAt?: unknown;
+        promptedAt?: unknown;
       };
       if (rec.sessionId !== sessionId || (rec.kind !== 'interactive' && rec.kind !== 'bg')) continue;
       if (typeof rec.pid !== 'number' || !isAlive(rec.pid)) continue;
       const name = typeof rec.name === 'string' && rec.name ? rec.name : undefined;
-      return { pid: rec.pid, ...(name ? { name } : {}) };
+      const num = (v: unknown): number | undefined =>
+        typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+      return {
+        pid: rec.pid,
+        ...(name ? { name } : {}),
+        ...(typeof rec.kind === 'string' ? { kind: rec.kind } : {}),
+        ...(typeof rec.status === 'string' ? { status: rec.status } : {}),
+        ...(num(rec.updatedAt) !== undefined ? { updatedAt: num(rec.updatedAt) } : {}),
+        ...(num(rec.statusUpdatedAt) !== undefined ? { statusUpdatedAt: num(rec.statusUpdatedAt) } : {}),
+        ...(num(rec.promptedAt) !== undefined ? { promptedAt: num(rec.promptedAt) } : {}),
+      };
     } catch {
       continue;
     }

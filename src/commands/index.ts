@@ -63,6 +63,7 @@ import {
 } from '../card/run-state';
 import { formatRelTime, listRecentSessions, type SessionSummary } from '../session/history';
 import { listLiveClaudeSessions, relayViaCourier } from '../attach/relay';
+import { liveSession } from '../attach/tmux-claude';
 import {
   listCodexThreadHistory,
   type CodexThreadHistoryEntry,
@@ -994,6 +995,35 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
     isCodex && ctx.sessionCatalog && ctx.sessionCatalogIdentity
       ? ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity)
       : undefined;
+  let attachLines: string[] | undefined;
+  if (ctx.scope.startsWith('attach:')) {
+    const sid = ctx.scope.slice('attach:'.length);
+    const live = await liveSession(sid).catch(() => undefined);
+    const pendingAt = ctx.controls.attach?.pendingSince(sid);
+    if (live) {
+      const ago = (t?: number) =>
+        t !== undefined ? `${Math.max(0, Math.round((Date.now() - t) / 1000))}s 前` : undefined;
+      const parts = [
+        live.status ? `状态 **${live.status}**` : undefined,
+        ago(live.statusUpdatedAt) ? `状态更新于 ${ago(live.statusUpdatedAt)}` : undefined,
+        ago(live.promptedAt) ? `最后一次被提示 ${ago(live.promptedAt)}` : undefined,
+      ].filter(Boolean);
+      attachLines = [
+        `🖥 **终端进程**: ${live.name ?? '(无 name)'} (pid ${live.pid}, ${live.kind ?? 'interactive'})${parts.length ? ' · ' + parts.join(' · ') : ''}`,
+        pendingAt !== undefined
+          ? `⏳ **等待回复**: 上一条消息已 relay ${Math.round((Date.now() - pendingAt) / 1000)}s，尚未收到本轮推送`
+          : '✓ **等待回复**: 无（relay 没有未完成的等待）',
+      ];
+
+    } else {
+      attachLines = [
+        '⚠️ **终端进程**: 不在运行（再发消息会尝试自动 resume）',
+        ...(pendingAt !== undefined
+          ? [`⏳ **等待回复**: 已等待 ${Math.round((Date.now() - pendingAt) / 1000)}s`]
+          : []),
+      ];
+    }
+  }
   const card = statusCard({
     profileName: ctx.controls.profile,
     cwd,
@@ -1010,6 +1040,7 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
     ownerState: formatOwnerState(ctx),
     scope: ctx.scope,
     chatMode: ctx.chatMode,
+    attachLines,
   });
   await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
 }

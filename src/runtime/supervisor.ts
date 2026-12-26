@@ -74,6 +74,7 @@ class ManagedProfile {
   private attach?: AttachService;
   private attachApi?: AttachApiHandle;
   private attachCleanupTimer?: ReturnType<typeof setInterval>;
+  private attachPendingTimer?: ReturnType<typeof setInterval>;
 
   constructor(
     readonly profile: string,
@@ -182,6 +183,13 @@ class ManagedProfile {
       cleanup();
       this.attachCleanupTimer = setInterval(cleanup, 60 * 60 * 1000);
       this.attachCleanupTimer.unref?.();
+      // Relay progress / failure notices for messages waiting on a turn's push.
+      this.attachPendingTimer = setInterval(() => {
+        void this.attach?.pollPendingReplies().catch((err) =>
+          log.warn('attach', 'pending-poll-failed', { err: String(err) }),
+        );
+      }, 10 * 1000);
+      this.attachPendingTimer.unref?.();
     } catch (err) {
       log.warn('attach', 'start-failed', { profile: this.profile, err: String(err) });
     }
@@ -190,6 +198,8 @@ class ManagedProfile {
   async stop(): Promise<void> {
     if (this.attachCleanupTimer) clearInterval(this.attachCleanupTimer);
     this.attachCleanupTimer = undefined;
+    if (this.attachPendingTimer) clearInterval(this.attachPendingTimer);
+    this.attachPendingTimer = undefined;
     await this.attachApi?.close().catch(() => undefined);
     this.attachApi = undefined;
     await this.attach?.flush().catch(() => undefined);

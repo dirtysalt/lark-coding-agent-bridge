@@ -6,7 +6,7 @@ import type { LarkChannel } from '@larksuite/channel';
 import { findLiveClaudeSession, listLiveClaudeSessions, parseSendMessageResult, readRelayCommand } from '../../../src/attach/relay.js';
 import { AttachService } from '../../../src/attach/service.js';
 import { AttachStore } from '../../../src/attach/store.js';
-import { lastTurnText, truncateForNotify } from '../../../src/attach/transcript.js';
+import { lastTurnText, transcriptSnapshot, truncateForNotify } from '../../../src/attach/transcript.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
 
@@ -140,7 +140,11 @@ describe('AttachService with dedicated groups', () => {
     for (const c of cleanups.splice(0)) await c();
   });
 
-  async function setupGroup() {
+  async function setupGroup(
+    overrides: Partial<
+      Pick<ConstructorParameters<typeof AttachService>[0], 'relay' | 'live' | 'revive'>
+    > = {},
+  ) {
     const dir = await tempDir();
     const cwd = await tempDir();
     const store = new AttachStore(join(dir, 'attached.json'), join(dir, 'attached'), 'claude');
@@ -180,6 +184,7 @@ describe('AttachService with dedicated groups', () => {
       chatAdmin,
       findLive,
       host: 'mac',
+      ...overrides,
     });
     cleanups.unshift(async () => {
       await Promise.all([store.flush(), sessions.flush(), workspaces.flush()]);
@@ -210,6 +215,55 @@ describe('AttachService with dedicated groups', () => {
     expect(send).not.toHaveBeenCalledWith(
       'oc_group_1',
       expect.objectContaining({ markdown: expect.stringContaining('hello') }),
+    );
+  });
+
+  it('stays quiet while a relayed message is running, and clears once the reply is pushed', async () => {
+    const live = vi.fn(async () => ({ pid: 1, name: 'ryan/live-name', kind: 'interactive', status: 'busy' }));
+    const relay = vi.fn(async (target: string) => ({ status: 'delivered' as const, target, detail: 'ok' }));
+    const { service, cwd, send } = await setupGroup({ live, relay });
+    const sid = 'abcdabcd-name';
+    await service.attach({ sessionId: sid, cwd, title: 'busy one' });
+    await service.deliver(sid, 'hello');
+    expect(service.pendingSince(sid)).toBeTypeOf('number');
+
+    // One status notice after ~1 minute, then silent (no periodic updates).
+    send.mockClear();
+    await service.pollPendingReplies(Date.now() + 61_000);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(
+      'oc_group_1',
+      expect.objectContaining({ markdown: expect.stringContaining('还没回复') }),
+    );
+    send.mockClear();
+    await service.pollPendingReplies(Date.now() + 6 * 60_000);
+    expect(send).not.toHaveBeenCalled();
+
+    await service.notify({ sessionId: sid, text: 'done' });
+    expect(service.pendingSince(sid)).toBeUndefined();
+  });
+
+  it('warns when the session goes idle or away without pushing its reply', async () => {
+    const live = vi.fn(async () => ({ pid: 1, name: 'ryan/live-name', kind: 'interactive', status: 'idle' }));
+    const relay = vi.fn(async (target: string) => ({ status: 'delivered' as const, target, detail: 'ok' }));
+    const { service, cwd, send } = await setupGroup({ live, relay });
+    const sid = 'abcdabcd-name';
+    await service.attach({ sessionId: sid, cwd, title: 'idle one' });
+    await service.deliver(sid, 'hello');
+    await service.pollPendingReplies(Date.now() + 50_000);
+    expect(send).toHaveBeenCalledWith(
+      'oc_group_1',
+      expect.objectContaining({ markdown: expect.stringContaining('idle') }),
+    );
+    expect(service.pendingSince(sid)).toBeUndefined();
+
+    send.mockClear();
+    live.mockResolvedValue(undefined as never);
+    await service.deliver(sid, 'again');
+    await service.pollPendingReplies(Date.now() + 20_000);
+    expect(send).toHaveBeenCalledWith(
+      'oc_group_1',
+      expect.objectContaining({ markdown: expect.stringContaining('不在运行') }),
     );
   });
 
@@ -411,6 +465,41 @@ describe('listLiveClaudeSessions', () => {
       { pid: process.pid, sessionId: 'sid-a', name: 'pa', cwd: '/repo', status: 'idle' },
     ]);
     expect(await listLiveClaudeSessions(join(dir, 'missing'))).toEqual([]);
+  });
+});
+
+describe('transcriptSnapshot', () => {
+  it('extracts the current turn text, most recent tool call, and last timestamp', () => {
+    const jsonl = [
+      JSON.stringify({ type: 'user', message: { content: 'old' } }),
+      JSON.stringify({ type: 'assistant', timestamp: '2026-12-26T08:00:00Z', message: { content: [{ type: 'text', text: 'old answer' }] } }),
+      JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: 'new question' }] } }),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-26T08:01:00Z',
+        message: {
+          content: [
+            { type: 'text', text: 'working on it' },
+            { type: 'tool_use', name: 'Bash', input: { command: 'npm test\n--watch' } },
+          ],
+        },
+      }),
+      JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: 'running' }] } }),
+    ].join('\n');
+    expect(transcriptSnapshot(jsonl)).toEqual({
+      turnText: 'working on it',
+      lastTool: { name: 'Bash', summary: 'npm test --watch' },
+      lastTimestamp: '2026-12-26T08:01:00Z',
+    });
+  });
+
+  it('ignores sidechain tool calls and tolerates malformed lines', () => {
+    const jsonl = [
+      'not json',
+      JSON.stringify({ type: 'assistant', isSidechain: true, message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: '/x' } }] } }),
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: '/y' } }] } }),
+    ].join('\n');
+    expect(transcriptSnapshot(jsonl).lastTool).toEqual({ name: 'Read', summary: '/y' });
   });
 });
 

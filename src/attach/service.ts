@@ -1,5 +1,7 @@
 import { existsSync } from 'node:fs';
-import { hostname } from 'node:os';
+import { readFile } from 'node:fs/promises';
+import { homedir, hostname } from 'node:os';
+import { join } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { log } from '../core/logger';
 import { resolveWorkingDirectory } from '../policy/workspace';
@@ -9,8 +11,9 @@ import { HttpError } from '../ui/http';
 import type { ChatAdmin } from './chat-admin';
 import { attachScope, isActiveEntry, type AttachEntry, type AttachStore } from './store';
 import { findLiveClaudeSession, relayViaCourier, type RelayResult } from './relay';
-import { reviveClaudeSession, type ReviveInput, type ReviveResult } from './revive';
-import { truncateForNotify } from './transcript';
+import { findSessionTranscript, reviveClaudeSession, type ReviveInput, type ReviveResult } from './revive';
+import { liveSession } from './tmux-claude';
+import { transcriptSnapshot, truncateForNotify, type TranscriptSnapshot } from './transcript';
 
 const SESSION_ID_RE = /^[0-9a-zA-Z][0-9a-zA-Z_-]{7,127}$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -23,6 +26,13 @@ function activeGroupName(title: string): string {
 /** Renamed on detach so ended sessions are recognizable. */
 function endedGroupName(title: string): string {
   return `⏸ ${title}`.slice(0, 60);
+}
+
+/** Last assistant text recovered from a transcript, as a message block. */
+function recoveredBlock(snap: TranscriptSnapshot | undefined): string {
+  const text = snap?.turnText;
+  if (!text) return '';
+  return `\n\n【transcript 里的最后结果】\n${truncateForNotify(text, 2500)}`;
 }
 
 export interface AttachInput {
@@ -46,6 +56,8 @@ export interface AttachServiceDeps {
    * exited. Injectable for tests; defaults to {@link reviveClaudeSession}.
    */
   revive?: (input: ReviveInput) => Promise<ReviveResult>;
+  /** Live-process lookup for relay progress notices (injectable for tests). */
+  live?: typeof liveSession;
   /** Raw chat rename / disband calls; omitted in tests = no-op. */
   chatAdmin?: ChatAdmin;
   sessions: SessionStore;
@@ -76,6 +88,8 @@ export class AttachService {
   private readonly reviving = new Map<string, Promise<ReviveResult>>();
   /** Last time a group was verified healthy (chat exists + owner still a member). */
   private readonly groupCheckedAt = new Map<string, number>();
+  /** Relayed messages awaiting the turn's Stop-hook push (progress / failure notices). */
+  private readonly pendingReplies = new Map<string, { startedAt: number; notifiedBusy?: boolean }>();
 
   constructor(private readonly deps: AttachServiceDeps) {
     this.host = deps.host ?? hostname().split('.')[0] ?? 'local';
@@ -253,6 +267,8 @@ export class AttachService {
     if (!isActiveEntry(entry)) {
       throw new HttpError(409, `session ${entry.sessionId} 已解除绑定（/lark-bridge-off），先重新 /lark-bridge-on`);
     }
+    // A turn finished and pushed its reply: no longer waiting on this relay.
+    this.pendingReplies.delete(entry.sessionId);
     const text = truncateForNotify(input.text.trim());
     if (!text) return entry;
     // Never push into a dead group (disbanded, or the owner left/deleted it):
@@ -305,10 +321,108 @@ export class AttachService {
     }
     const result = await (this.deps.relay ?? relayViaCourier)(live.name, text);
     if (result.status === 'delivered') {
+      this.pendingReplies.set(sessionId, { startedAt: Date.now() });
       this.deps.store.touch(sessionId, `↩ ${text.slice(0, 110)}`);
       if (revived) return { ...result, revived: true };
     }
     return result;
+  }
+
+  /** When the relayed message for `sessionId` started waiting for its turn's push, if still pending. */
+  pendingSince(sessionId: string): number | undefined {
+    return this.pendingReplies.get(sessionId)?.startedAt;
+  }
+
+  private async transcriptSnapshotFor(sessionId: string): Promise<TranscriptSnapshot | undefined> {
+    try {
+      const dir = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude');
+      const path = await findSessionTranscript(sessionId, dir);
+      if (!path) return undefined;
+      return transcriptSnapshot(await readFile(path, 'utf8'));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Outcome check for relayed messages: one status notice if still running
+   * after ~1 minute (never repeated periodically), and a warning if the session
+   * goes away or turns idle without its Stop-hook push (including the last
+   * result read from its transcript). /status shows live progress on demand.
+   * Called on a timer by the supervisor.
+   */
+  async pollPendingReplies(now = Date.now()): Promise<void> {
+    if (this.pendingReplies.size === 0) return;
+    const liveFn = this.deps.live ?? liveSession;
+    for (const [sessionId, pending] of [...this.pendingReplies]) {
+      const entry = this.deps.store.get(sessionId);
+      if (!entry || !isActiveEntry(entry)) {
+        this.pendingReplies.delete(sessionId);
+        continue;
+      }
+      const chatId = entry.chatId ?? this.hubChatId;
+      if (!chatId) {
+        this.pendingReplies.delete(sessionId);
+        continue;
+      }
+      if (entry.chatId) {
+        const health = await this.checkGroupHealth(entry.chatId, entry.ownerOpenId, 5 * 60 * 1000);
+        if (health === 'gone' || health === 'owner-left') {
+          this.pendingReplies.delete(sessionId);
+          if (!existsSync(entry.cwd)) {
+            await this.deps.store.remove(entry.sessionId);
+          } else {
+            await this.deps.store.markDetached(entry.sessionId, now);
+          }
+          continue;
+        }
+      }
+      const ageMs = now - pending.startedAt;
+      if (ageMs < 10_000) continue;
+      const live = await liveFn(sessionId).catch(() => undefined);
+      const send = (markdown: string) =>
+        this.push(chatId, entry, markdown).catch((err) =>
+          log.warn('attach', 'relay-progress-push-failed', { sessionId, err: String(err) }),
+        );
+      if (!live) {
+        this.pendingReplies.delete(sessionId);
+        log.info('attach', 'relay-progress-gone', { sessionId, ageMs });
+        const snap = await this.transcriptSnapshotFor(sessionId);
+        await send(
+          `⚠️ session \`${entry.title}\` 已不在运行（终端/进程退出，已等 ${Math.round(ageMs / 1000)}s），这轮大概率没回复；在群里再发一条消息会尝试自动 resume。${recoveredBlock(snap)}`,
+        );
+        continue;
+      }
+      const who = live.name ? `\`${live.name}\` ` : '';
+      const ago = (t?: number) =>
+        t !== undefined ? `${Math.max(0, Math.round((now - t) / 1000))}s 前` : undefined;
+      const detail = [
+        live.status ? `status=${live.status}` : 'status=busy',
+        ago(live.statusUpdatedAt) ? `状态更新于 ${ago(live.statusUpdatedAt)}` : undefined,
+        ago(live.promptedAt) ? `最近被提示于 ${ago(live.promptedAt)}` : undefined,
+      ]
+        .filter(Boolean)
+        .join('，');
+      if (live.status === 'idle' && ageMs >= 30_000) {
+        this.pendingReplies.delete(sessionId);
+        log.info('attach', 'relay-progress-idle-no-push', { sessionId, ageMs });
+        const snap = await this.transcriptSnapshotFor(sessionId);
+        await send(
+          `⚠️ session ${who}已是 idle（约 ${Math.round(ageMs / 1000)}s，${detail}），但没收到这轮的回复推送——可能 Stop hook 或网络出了问题。${recoveredBlock(snap) || '（transcript 里也没有读到最后结果）'}`,
+        );
+        continue;
+      }
+      // One-time status notice when the turn is still running after ~1 minute
+      // (no repeated periodic updates afterwards; /status is on demand).
+      if (ageMs >= 60_000 && !pending.notifiedBusy) {
+        pending.notifiedBusy = true;
+        log.info('attach', 'relay-progress-busy', { sessionId, ageMs });
+        await send(
+          `⏳ 已等 ${Math.round(ageMs / 1000)}s 还没回复；session ${who}还在工作（status=${live.status ?? 'busy'}）。完成后会自动把回复推到这个群；想再查可以发 /status。`,
+        );
+      }
+
+    }
   }
 
   private reviveOnce(sessionId: string, input: ReviveInput): Promise<ReviveResult> {
